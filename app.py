@@ -2,12 +2,14 @@
 import re
 import secrets
 import sys
+import sqlite3
 from datetime import datetime, timedelta
 from functools import wraps
 from getpass import getpass
 from urllib.parse import urlsplit
 
 import pyodbc
+import mysql.connector
 from dotenv import load_dotenv
 from flask import (
     Flask,
@@ -21,6 +23,7 @@ from flask import (
     url_for,
 )
 from flask_socketio import SocketIO, emit, join_room, leave_room, disconnect
+from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 
 load_dotenv()
@@ -37,23 +40,102 @@ app.config.update(
     PERMANENT_SESSION_LIFETIME=timedelta(hours=8),
     SESSION_REFRESH_EACH_REQUEST=True,
     MAX_CONTENT_LENGTH=64 * 1024,
+    PREFERRED_URL_SCHEME=os.getenv("PREFERRED_URL_SCHEME", "http"),
 )
 
-socketio = SocketIO(app, cors_allowed_origins="*", async_mode="threading", manage_session=False)
+if os.getenv("TRUST_PROXY", "false").lower() == "true":
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_port=1, x_prefix=1)
+
+_socketio_origins = os.getenv("SOCKETIO_CORS_ORIGINS", "*").strip()
+socketio_cors_origins = "*" if _socketio_origins == "*" else [o.strip() for o in _socketio_origins.split(",") if o.strip()]
+socketio = SocketIO(app, cors_allowed_origins=socketio_cors_origins, async_mode="threading", manage_session=False)
 
 ORDER_STATUSES = {"pending", "approved", "rejected"}
 EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 PHONE_RE = re.compile(r"^[0-9+\-()\s]{7,30}$")
 
+# Detect if using SQLite (for development)
+_USING_SQLITE = False
 
-def odbc_value(value):
-    return "{" + str(value).replace("}", "}}") + "}"
+
+def _set_using_sqlite(value: bool):
+    global _USING_SQLITE
+    _USING_SQLITE = value
+
+
+def is_using_sqlite() -> bool:
+    return _USING_SQLITE
+
+
+# Database type selector: "sqlserver", "mariadb", or "sqlite"
+_DB_TYPE = os.getenv("DB_TYPE", "sqlserver").lower()
+
+
+# Initialize SQLite on import for development (only if not using MariaDB)
+if _DB_TYPE != "mariadb" and not os.getenv("SQL_SERVER_CONNECTION_STRING"):
+    try:
+        import pyodbc
+        # Check if ODBC driver is available
+        pyodbc.connect("DRIVER={ODBC Driver 17 for SQL Server};SERVER=localhost;DATABASE=master;Trusted_Connection=yes;TrustServerCertificate=yes", timeout=1)
+    except Exception:
+        _set_using_sqlite(True)
+
+
+def is_using_mariadb() -> bool:
+    return _DB_TYPE == "mariadb"
+
+
+def get_mariadb_connection():
+    """Get a MariaDB/MySQL connection using mysql-connector-python."""
+    host = os.getenv("MARIADB_HOST", "127.0.0.1")
+    port = int(os.getenv("MARIADB_PORT", "3306"))
+    database = os.getenv("MARIADB_DATABASE")
+    username = os.getenv("MARIADB_USERNAME")
+    password = os.getenv("MARIADB_PASSWORD")
+    
+    if not database:
+        raise RuntimeError("MARIADB_DATABASE is not set")
+    if not username:
+        raise RuntimeError("MARIADB_USERNAME is not set")
+    if not password:
+        raise RuntimeError("MARIADB_PASSWORD is not set")
+    
+    return mysql.connector.connect(
+        host=host,
+        port=port,
+        database=database,
+        user=username,
+        password=password,
+        autocommit=False,
+        connection_timeout=int(os.getenv("SQL_CONNECTION_TIMEOUT", "10")),
+    )
 
 
 def get_db_connection():
+    """Get a database connection based on DB_TYPE environment variable."""
+    global _DB_TYPE
+    
+    # If explicit DB_TYPE is set, use it
+    if _DB_TYPE == "mariadb":
+        try:
+            return get_mariadb_connection()
+        except Exception as e:
+            app.logger.error(f"MariaDB connection failed: {e}")
+            raise
+    elif _DB_TYPE == "sqlite":
+        _set_using_sqlite(True)
+        sqlite_path = os.getenv("SQLITE_DB_PATH", os.path.join(BASE_DIR, "nisanho_dev.db"))
+        conn = sqlite3.connect(sqlite_path, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        return conn
+    
+    # Default: SQL Server (existing logic)
     conn_str = os.getenv("SQL_SERVER_CONNECTION_STRING")
     if conn_str:
-        return pyodbc.connect(conn_str, autocommit=False, timeout=int(os.getenv("SQL_CONNECTION_TIMEOUT", "10")))
+        try:
+            return pyodbc.connect(conn_str, autocommit=False, timeout=int(os.getenv("SQL_CONNECTION_TIMEOUT", "10")))
+        except Exception:
+            pass
 
     driver = os.getenv("SQL_DRIVER", "ODBC Driver 17 for SQL Server").strip("{}")
     server = os.getenv("SQL_SERVER", r"localhost\SQLEXPRESS")
@@ -72,11 +154,19 @@ def get_db_connection():
         parts.extend([f"UID={odbc_value(username)}", f"PWD={odbc_value(password)}"])
     else:
         parts.append("Trusted_Connection=yes")
-    return pyodbc.connect(
-        ";".join(parts),
-        autocommit=False,
-        timeout=int(os.getenv("SQL_CONNECTION_TIMEOUT", "10")),
-    )
+    try:
+        return pyodbc.connect(
+            ";".join(parts),
+            autocommit=False,
+            timeout=int(os.getenv("SQL_CONNECTION_TIMEOUT", "10")),
+        )
+    except Exception:
+        # Fallback to SQLite for development
+        sqlite_path = os.getenv("SQLITE_DB_PATH", os.path.join(BASE_DIR, "nisanho_dev.db"))
+        conn = sqlite3.connect(sqlite_path, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        _set_using_sqlite(True)
+        return conn
 
 
 def rows_to_dicts(cursor):
@@ -86,7 +176,166 @@ def rows_to_dicts(cursor):
     return [dict(zip(cols, row)) for row in cursor.fetchall()]
 
 
+def init_sqlite_db():
+    """Initialize SQLite database with required tables for development."""
+    sqlite_path = os.getenv("SQLITE_DB_PATH", os.path.join(BASE_DIR, "nisanho_dev.db"))
+    conn = sqlite3.connect(sqlite_path, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    try:
+        cur = conn.cursor()
+        # Customers table
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS customers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                full_name TEXT NOT NULL,
+                company_name TEXT,
+                email TEXT NOT NULL UNIQUE,
+                phone TEXT,
+                password_hash TEXT,
+                is_active INTEGER NOT NULL DEFAULT 1,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        # Orders table
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS orders (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tracking_number TEXT,
+                customer_id INTEGER,
+                full_name TEXT NOT NULL,
+                company_name TEXT,
+                email TEXT NOT NULL,
+                phone TEXT,
+                service_required TEXT,
+                shipping_method TEXT,
+                origin TEXT,
+                destination TEXT,
+                cargo_type TEXT,
+                weight TEXT,
+                message TEXT,
+                status TEXT NOT NULL DEFAULT 'pending',
+                submission_date DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                approved_at DATETIME,
+                approved_by TEXT,
+                rejected_at DATETIME,
+                rejected_by TEXT,
+                rejection_reason TEXT,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (customer_id) REFERENCES customers(id)
+            )
+        """)
+        # Admin users table
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS admin_users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                email TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL,
+                full_name TEXT,
+                is_active INTEGER NOT NULL DEFAULT 1,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        # Admin audit log
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS admin_audit_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                admin_email TEXT NOT NULL,
+                action TEXT NOT NULL,
+                order_id INTEGER,
+                details TEXT,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        # Contact messages
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS contact_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                full_name TEXT NOT NULL,
+                email TEXT NOT NULL,
+                subject TEXT,
+                message TEXT NOT NULL,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        # Conversations
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS conversations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                customer_id INTEGER NOT NULL,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                last_message_at DATETIME,
+                FOREIGN KEY (customer_id) REFERENCES customers(id),
+                UNIQUE(customer_id)
+            )
+        """)
+        # Chat messages
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS chat_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                conversation_id INTEGER NOT NULL,
+                sender_role TEXT NOT NULL,
+                sender_id INTEGER,
+                sender_name TEXT,
+                body TEXT NOT NULL,
+                is_read INTEGER NOT NULL DEFAULT 0,
+                read_at DATETIME,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (conversation_id) REFERENCES conversations(id)
+            )
+        """)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _translate_query(query: str) -> str:
+    """Translate SQL Server syntax to SQLite/MariaDB for development."""
+    # Handle MariaDB
+    if is_using_mariadb():
+        # Replace ? with %s for mysql-connector-python
+        query = query.replace("?", "%s")
+        # Remove dbo. schema prefix
+        query = query.replace("dbo.", "")
+        # Replace TOP n with LIMIT n
+        import re
+        query = re.sub(r'SELECT\s+TOP\s+(\d+)\s+', r'SELECT ', query, flags=re.IGNORECASE)
+        top_match = re.search(r'TOP\s+(\d+)', query, flags=re.IGNORECASE)
+        if top_match and 'LIMIT' not in query.upper():
+            limit_val = top_match.group(1)
+            query = re.sub(r'TOP\s+\d+\s+', '', query, flags=re.IGNORECASE)
+            query = query.rstrip().rstrip(';') + f' LIMIT {limit_val}'
+        # Replace GETDATE() with NOW()
+        query = query.replace("GETDATE()", "NOW()")
+        return query
+    
+    # Handle SQLite
+    if is_using_sqlite():
+        # Remove dbo. schema prefix
+        query = query.replace("dbo.", "")
+        # Replace TOP n with LIMIT n at the end of query
+        import re
+        # Handle SELECT TOP n ... -> SELECT ... LIMIT n
+        query = re.sub(r'SELECT\s+TOP\s+(\d+)\s+', r'SELECT ', query, flags=re.IGNORECASE)
+        # Add LIMIT at the end if TOP was found
+        top_match = re.search(r'TOP\s+(\d+)', query, flags=re.IGNORECASE)
+        if top_match and 'LIMIT' not in query.upper():
+            limit_val = top_match.group(1)
+            query = re.sub(r'TOP\s+\d+\s+', '', query, flags=re.IGNORECASE)
+            query = query.rstrip().rstrip(';') + f' LIMIT {limit_val}'
+        # Replace GETDATE() with CURRENT_TIMESTAMP
+        query = query.replace("GETDATE()", "CURRENT_TIMESTAMP")
+        return query
+    
+    # SQL Server - no translation needed
+    return query
+
+
 def fetch_all(query, params=()):
+    query = _translate_query(query)
     conn = None
     try:
         conn = get_db_connection()
@@ -99,11 +348,13 @@ def fetch_all(query, params=()):
 
 
 def fetch_one(query, params=()):
+    query = _translate_query(query)
     rows = fetch_all(query, params)
     return rows[0] if rows else None
 
 
 def execute(query, params=(), commit=False):
+    query = _translate_query(query)
     conn = None
     try:
         conn = get_db_connection()
@@ -121,33 +372,194 @@ def execute(query, params=(), commit=False):
             conn.close()
 
 
+def _insert_order(cur, tracking_number, payload):
+    """Insert order and return new ID (works with both SQL Server and SQLite)."""
+    if is_using_sqlite():
+        cur.execute(
+            """
+            INSERT INTO orders
+                (tracking_number, full_name, company_name, email, phone,
+                 service_required, shipping_method, origin, destination,
+                 cargo_type, weight, message, status, submission_date, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+            """,
+            (
+                tracking_number,
+                payload["full_name"],
+                payload["company_name"],
+                payload["email"],
+                payload["phone"],
+                payload["service_required"],
+                payload["shipping_method"],
+                payload["origin"],
+                payload["destination"],
+                payload["cargo_type"],
+                payload["weight"],
+                payload["message"],
+            ),
+        )
+        return cur.lastrowid
+    else:
+        cur.execute(
+            """
+            INSERT INTO dbo.orders
+                (tracking_number, full_name, company_name, email, phone,
+                 service_required, shipping_method, origin, destination,
+                 cargo_type, weight, message, status, submission_date, created_at, updated_at)
+            OUTPUT INSERTED.id
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', GETDATE(), GETDATE(), GETDATE())
+            """,
+            (
+                tracking_number,
+                payload["full_name"],
+                payload["company_name"],
+                payload["email"],
+                payload["phone"],
+                payload["service_required"],
+                payload["shipping_method"],
+                payload["origin"],
+                payload["destination"],
+                payload["cargo_type"],
+                payload["weight"],
+                payload["message"],
+            ),
+        )
+        return cur.fetchone()[0]
+
+
+def validate_order_payload(data):
+    errors = {}
+    full_name = clean_text(data.get("fullName"), 200)
+    company_name = clean_text(data.get("companyName"), 200)
+    email = clean_text(data.get("email"), 200).lower()
+    phone = clean_text(data.get("phone"), 50)
+    service = clean_text(data.get("service"), 100)
+    shipping_method = clean_text(data.get("shippingMethod"), 50) or "Not Sure"
+    origin = clean_text(data.get("origin"), 200)
+    destination = clean_text(data.get("destination"), 200)
+    cargo_type = clean_text(data.get("cargoType"), 200)
+    weight = clean_text(data.get("weight"), 100)
+    message = clean_text(data.get("message"), 4000)
+
+    if not full_name:
+        errors["fullName"] = "Full name is required."
+    if not email or not EMAIL_RE.fullmatch(email):
+        errors["email"] = "A valid email address is required."
+    if not phone or not PHONE_RE.fullmatch(phone):
+        errors["phone"] = "A valid phone number is required."
+    if not service:
+        errors["service"] = "Service required is required."
+
+    cleaned = {
+        "full_name": full_name,
+        "company_name": company_name or None,
+        "email": email or None,
+        "phone": phone or None,
+        "service_required": service or None,
+        "shipping_method": shipping_method,
+        "origin": origin or None,
+        "destination": destination or None,
+        "cargo_type": cargo_type or None,
+        "weight": weight or None,
+        "message": message or None,
+    }
+    return cleaned, errors
+
+
+def validate_contact_payload(data):
+    full_name = clean_text(data.get("fullName"), 200)
+    email = clean_text(data.get("email"), 200).lower()
+    subject = clean_text(data.get("subject"), 200)
+    message = clean_text(data.get("message"), 4000)
+    errors = {}
+    if not full_name:
+        errors["fullName"] = "Full name is required."
+    if not email or not EMAIL_RE.fullmatch(email):
+        errors["email"] = "A valid email address is required."
+    if not message:
+        errors["message"] = "A message is required."
+    return {"full_name": full_name, "email": email, "subject": subject or None, "message": message}, errors
+
+
+def generate_tracking_number(order_id):
+    return f"NIS-{datetime.now().strftime('%Y')}-{int(order_id):04d}"
+
+
+def _parse_dt(value):
+    """Parse datetime from string (SQLite) or return as-is (SQL Server)."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        try:
+            return datetime.fromisoformat(value.replace('Z', '+00:00'))
+        except ValueError:
+            return None
+    return value
+
+
 def table_has_column(table, column):
-    row = fetch_one(
-        """
-        SELECT 1 AS ok
-        FROM INFORMATION_SCHEMA.COLUMNS
-        WHERE TABLE_SCHEMA = 'dbo' AND TABLE_NAME = ? AND COLUMN_NAME = ?
-        """,
-        (table, column),
-    )
+    if is_using_sqlite():
+        row = fetch_one(
+            "SELECT 1 AS ok FROM pragma_table_info(?) WHERE name=?",
+            (table, column),
+        )
+    elif is_using_mariadb():
+        row = fetch_one(
+            """
+            SELECT 1 AS ok
+            FROM INFORMATION_SCHEMA.COLUMNS
+            WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?
+            """,
+            (table, column),
+        )
+    else:
+        row = fetch_one(
+            """
+            SELECT 1 AS ok
+            FROM INFORMATION_SCHEMA.COLUMNS
+            WHERE TABLE_SCHEMA = 'dbo' AND TABLE_NAME = ? AND COLUMN_NAME = ?
+            """,
+            (table, column),
+        )
     return bool(row)
 
 
 def table_exists(table):
-    row = fetch_one(
-        "SELECT 1 AS ok FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA='dbo' AND TABLE_NAME=?",
-        (table,),
-    )
+    if is_using_sqlite():
+        row = fetch_one(
+            "SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name=?",
+            (table,),
+        )
+    elif is_using_mariadb():
+        row = fetch_one(
+            "SELECT 1 AS ok FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME=?",
+            (table,),
+        )
+    else:
+        row = fetch_one(
+            "SELECT 1 AS ok FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA='dbo' AND TABLE_NAME=?",
+            (table,),
+        )
     return bool(row)
 
 
 def require_admin_users_table():
     if not table_exists("admin_users"):
-        raise RuntimeError("dbo.admin_users is missing. Apply database/migrations.sql first.")
+        raise RuntimeError("admin_users table is missing. Run database migrations first.")
 
 
 def get_admin_user(email):
     require_admin_users_table()
+    if is_using_sqlite():
+        return fetch_one(
+            "SELECT id, email, password_hash, is_active FROM admin_users WHERE LOWER(email)=LOWER(?) LIMIT 1",
+            (email,),
+        )
+    elif is_using_mariadb():
+        return fetch_one(
+            "SELECT id, email, password_hash, is_active FROM admin_users WHERE LOWER(email)=LOWER(?) LIMIT 1",
+            (email,),
+        )
     return fetch_one(
         "SELECT TOP 1 id, email, password_hash, is_active FROM dbo.admin_users WHERE LOWER(email)=LOWER(?)",
         (email,),
@@ -172,13 +584,30 @@ def create_admin_account(email):
     conn = get_db_connection()
     try:
         cur = conn.cursor()
-        cur.execute(
-            """
-            INSERT INTO dbo.admin_users (email, password_hash, full_name, is_active, created_at, updated_at)
-            VALUES (?, ?, ?, 1, GETDATE(), GETDATE())
-            """,
-            (email, generate_password_hash(password), "Administrator"),
-        )
+        if is_using_sqlite():
+            cur.execute(
+                """
+                INSERT INTO admin_users (email, password_hash, full_name, is_active, created_at, updated_at)
+                VALUES (?, ?, ?, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                """,
+                (email, generate_password_hash(password), "Administrator"),
+            )
+        elif is_using_mariadb():
+            cur.execute(
+                """
+                INSERT INTO admin_users (email, password_hash, full_name, is_active, created_at, updated_at)
+                VALUES (%s, %s, %s, 1, NOW(), NOW())
+                """,
+                (email, generate_password_hash(password), "Administrator"),
+            )
+        else:
+            cur.execute(
+                """
+                INSERT INTO dbo.admin_users (email, password_hash, full_name, is_active, created_at, updated_at)
+                VALUES (?, ?, ?, 1, GETDATE(), GETDATE())
+                """,
+                (email, generate_password_hash(password), "Administrator"),
+            )
         conn.commit()
     except Exception:
         conn.rollback()
@@ -244,43 +673,84 @@ def clean_text(value, max_len=200):
     return text[:max_len] if len(text) > max_len else text
 
 
-def validate_order_payload(data):
-    errors = {}
-    full_name = clean_text(data.get("fullName"), 200)
-    company_name = clean_text(data.get("companyName"), 200)
-    email = clean_text(data.get("email"), 200).lower()
-    phone = clean_text(data.get("phone"), 50)
-    service = clean_text(data.get("service"), 100)
-    shipping_method = clean_text(data.get("shippingMethod"), 50) or "Not Sure"
-    origin = clean_text(data.get("origin"), 200)
-    destination = clean_text(data.get("destination"), 200)
-    cargo_type = clean_text(data.get("cargoType"), 200)
-    weight = clean_text(data.get("weight"), 100)
-    message = clean_text(data.get("message"), 4000)
-
-    if not full_name:
-        errors["fullName"] = "Full name is required."
-    if not email or not EMAIL_RE.fullmatch(email):
-        errors["email"] = "A valid email address is required."
-    if not phone or not PHONE_RE.fullmatch(phone):
-        errors["phone"] = "A valid phone number is required."
-    if not service:
-        errors["service"] = "Service required is required."
-
-    cleaned = {
-        "full_name": full_name,
-        "company_name": company_name or None,
-        "email": email or None,
-        "phone": phone or None,
-        "service_required": service or None,
-        "shipping_method": shipping_method,
-        "origin": origin or None,
-        "destination": destination or None,
-        "cargo_type": cargo_type or None,
-        "weight": weight or None,
-        "message": message or None,
-    }
-    return cleaned, errors
+def _insert_order(cur, tracking_number, payload):
+    """Insert order and return new ID (works with SQL Server, SQLite, and MariaDB)."""
+    if is_using_sqlite():
+        cur.execute(
+            """
+            INSERT INTO orders
+                (tracking_number, full_name, company_name, email, phone,
+                 service_required, shipping_method, origin, destination,
+                 cargo_type, weight, message, status, submission_date, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+            """,
+            (
+                tracking_number,
+                payload["full_name"],
+                payload["company_name"],
+                payload["email"],
+                payload["phone"],
+                payload["service_required"],
+                payload["shipping_method"],
+                payload["origin"],
+                payload["destination"],
+                payload["cargo_type"],
+                payload["weight"],
+                payload["message"],
+            ),
+        )
+        return cur.lastrowid
+    elif is_using_mariadb():
+        cur.execute(
+            """
+            INSERT INTO orders
+                (tracking_number, full_name, company_name, email, phone,
+                 service_required, shipping_method, origin, destination,
+                 cargo_type, weight, message, status, submission_date, created_at, updated_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending', NOW(), NOW(), NOW())
+            """,
+            (
+                tracking_number,
+                payload["full_name"],
+                payload["company_name"],
+                payload["email"],
+                payload["phone"],
+                payload["service_required"],
+                payload["shipping_method"],
+                payload["origin"],
+                payload["destination"],
+                payload["cargo_type"],
+                payload["weight"],
+                payload["message"],
+            ),
+        )
+        return cur.lastrowid
+    else:
+        cur.execute(
+            """
+            INSERT INTO dbo.orders
+                (tracking_number, full_name, company_name, email, phone,
+                 service_required, shipping_method, origin, destination,
+                 cargo_type, weight, message, status, submission_date, created_at, updated_at)
+            OUTPUT INSERTED.id
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', GETDATE(), GETDATE(), GETDATE())
+            """,
+            (
+                tracking_number,
+                payload["full_name"],
+                payload["company_name"],
+                payload["email"],
+                payload["phone"],
+                payload["service_required"],
+                payload["shipping_method"],
+                payload["origin"],
+                payload["destination"],
+                payload["cargo_type"],
+                payload["weight"],
+                payload["message"],
+            ),
+        )
+        return cur.fetchone()[0]
 
 
 def validate_contact_payload(data):
@@ -459,24 +929,14 @@ def customer_register():
             flash("An account with that email already exists.", "error")
             return render_template("customer/register.html"), 400
 
-        conn = get_db_connection()
-        try:
-            cur = conn.cursor()
-            cur.execute(
-                """
-                INSERT INTO dbo.customers (full_name, company_name, email, phone, password_hash, is_active, created_at, updated_at)
-                VALUES (?, NULL, ?, ?, ?, 1, GETDATE(), GETDATE())
-                """,
-                (full_name, email, phone, generate_password_hash(password)),
-            )
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            app.logger.exception("Failed to register customer.")
-            flash("Could not create your account. Please try again later.", "error")
-            return render_template("customer/register.html"), 500
-        finally:
-            conn.close()
+        execute(
+            """
+            INSERT INTO dbo.customers (full_name, company_name, email, phone, password_hash, is_active, created_at, updated_at)
+            VALUES (?, NULL, ?, ?, ?, 1, GETDATE(), GETDATE())
+            """,
+            (full_name, email, phone, generate_password_hash(password)),
+            commit=True,
+        )
 
         flash("Account created. Please log in.", "success")
         return redirect(url_for("customer_login"))
@@ -498,33 +958,12 @@ def api_create_order():
         conn = get_db_connection()
         cur = conn.cursor()
         temporary_tracking_number = f"TEMP-{secrets.token_hex(16).upper()}"
-        cur.execute(
-            """
-            INSERT INTO dbo.orders
-                (tracking_number, full_name, company_name, email, phone,
-                 service_required, shipping_method, origin, destination,
-                 cargo_type, weight, message, status, submission_date, created_at, updated_at)
-            OUTPUT INSERTED.id
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', GETDATE(), GETDATE(), GETDATE())
-            """,
-            (
-                temporary_tracking_number,
-                payload["full_name"],
-                payload["company_name"],
-                payload["email"],
-                payload["phone"],
-                payload["service_required"],
-                payload["shipping_method"],
-                payload["origin"],
-                payload["destination"],
-                payload["cargo_type"],
-                payload["weight"],
-                payload["message"],
-            ),
-        )
-        new_id = cur.fetchone()[0]
+        new_id = _insert_order(cur, temporary_tracking_number, payload)
         tracking_number = generate_tracking_number(new_id)
-        cur.execute("UPDATE dbo.orders SET tracking_number = ? WHERE id = ?", (tracking_number, new_id))
+        if is_using_mariadb():
+            cur.execute("UPDATE orders SET tracking_number = %s WHERE id = %s", (tracking_number, new_id))
+        else:
+            cur.execute("UPDATE orders SET tracking_number = ? WHERE id = ?", (tracking_number, new_id))
         conn.commit()
         try:
             socketio.emit("order_created", {
@@ -570,11 +1009,14 @@ def api_track_order(tracking_number):
     status = str(order["status"] or "").lower()
     if status not in ORDER_STATUSES:
         status = "pending"
-    updated_at = order["updated_at"] or order["submission_date"]
+    submitted_at = _parse_dt(order["submission_date"])
+    updated_at = _parse_dt(order["updated_at"] or order["submission_date"])
+    approved_at = _parse_dt(order["approved_at"])
+    rejected_at = _parse_dt(order["rejected_at"])
     if status == "approved":
-        latest_update = f"Order approved on {(order['approved_at'] or updated_at):%b %d, %Y %I:%M %p}."
+        latest_update = f"Order approved on {(approved_at or updated_at):%b %d, %Y %I:%M %p}."
     elif status == "rejected":
-        latest_update = f"Order rejected on {(order['rejected_at'] or updated_at):%b %d, %Y %I:%M %p}."
+        latest_update = f"Order rejected on {(rejected_at or updated_at):%b %d, %Y %I:%M %p}."
     else:
         latest_update = "Your order has been received and is awaiting review."
     return jsonify(
@@ -582,7 +1024,7 @@ def api_track_order(tracking_number):
             "ok": True,
             "tracking_number": order["tracking_number"],
             "status": status,
-            "submitted_at": order["submission_date"].strftime("%b %d, %Y %I:%M %p"),
+            "submitted_at": submitted_at.strftime("%b %d, %Y %I:%M %p") if submitted_at else "-",
             "latest_update": latest_update,
         }
     )
@@ -1305,6 +1747,7 @@ def on_chat_send(data):
 
 
 def main():
+    init_sqlite_db()
     if len(sys.argv) > 1 and sys.argv[1] == "create-admin":
         email = sys.argv[2] if len(sys.argv) > 2 else input("Administrator email: ")
         try:
@@ -1321,22 +1764,21 @@ def main():
     host = os.getenv("FLASK_HOST", "127.0.0.1")
     port = int(os.getenv("PORT", "5000"))
     debug = os.getenv("FLASK_DEBUG", "false").lower() == "true"
-    base_url = f"http://{host}:{port}"
+    public_base = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
+    open_base = public_base or f"http://{host}:{port}"
 
     if os.getenv("AUTO_OPEN_BROWSER", "true").lower() == "true" and not debug:
         import threading
         import webbrowser
 
         def _open_browser():
-            webbrowser.open(f"{base_url}/")
+            webbrowser.open(f"{open_base}/")
 
         threading.Timer(1.0, _open_browser).start()
 
-    print(f"Customer site:   {base_url}/")
-    print(f"Customer login:  {base_url}/login")
-    print(f"Customer portal: {base_url}/customer")
-    print(f"Admin login:     {base_url}/admin/login")
-    print(f"Admin dashboard: {base_url}/admin")
+    if public_base:
+        print(f"Customer site:   {public_base}/")
+        print(f"Admin login:     {public_base}/admin/login")
 
     socketio.run(
         app,
