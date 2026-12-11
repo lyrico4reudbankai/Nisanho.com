@@ -18,7 +18,7 @@
     <div class="card-body p-0 overflow-x-auto">
       {% if messages %}
       <table class="admin-table min-w-[760px]">
-        <thead><tr><th>Received</th><th>Sender</th><th>Subject</th><th>Message</th></tr></thead>
+        <thead><tr><th>Received</th><th>Sender</th><th>Subject</th><th>Message</th><th class="w-32">Action</th></tr></thead>
         <tbody>
           {% for item in messages %}
           <tr>
@@ -26,6 +26,9 @@
             <td><div class="font-medium">{{ item.full_name }}</div><a class="text-cyan-300 hover:underline text-sm" href="mailto:{{ item.email }}">{{ item.email }}</a></td>
             <td>{{ item.subject or '-' }}</td>
             <td class="whitespace-pre-wrap">{{ item.message }}</td>
+            <td>
+              <a href="{{ url_for('admin_message_detail', message_id=item.id) }}" class="btn-cyan px-3 py-1.5 rounded-lg text-sm"><i class="fa-solid fa-eye mr-1"></i>View / Reply</a>
+            </td>
           </tr>
           {% endfor %}
         </tbody>

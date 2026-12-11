@@ -13,6 +13,23 @@
       </div>
       <div class="flex items-center gap-2">
         <a href="{{ url_for('customer_dashboard') }}" class="btn-outline-cyan px-3 py-2 rounded-lg text-sm"><i class="fa-solid fa-arrow-left mr-2"></i>Dashboard</a>
+        <div class="ml-4 relative">
+          <button id="customer-notification-bell" class="p-2 rounded-lg hover:bg-slate-700/50 text-slate-400 hover:text-slate-100 transition-colors" aria-label="Notifications">
+            <i class="fa-solid fa-bell text-lg"></i>
+            <span id="customer-notification-badge" class="absolute top-1 right-1 inline-flex items-center justify-center min-w-[1.25rem] h-5 px-1.5 rounded-full bg-orange-500 text-white text-[10px] font-bold hidden">0</span>
+          </button>
+          <div id="customer-notification-dropdown" class="hidden absolute right-0 mt-2 w-80 bg-[#000A3C] border border-orange/30 rounded-lg shadow-2xl z-50 divide-y divide-slate-700/40">
+            <div class="px-4 py-3 border-b border-slate-700/40">
+              <div class="flex items-center justify-between">
+                <h3 class="text-sm font-semibold text-slate-100">Notifications</h3>
+                <button id="customer-mark-all-read" class="text-xs text-cyan-400 hover:text-cyan-300">Mark all read</button>
+              </div>
+            </div>
+            <div id="customer-notification-list" class="max-h-96 overflow-y-auto py-2">
+              <div class="px-4 py-4 text-center text-sm text-slate-500">No notifications</div>
+            </div>
+          </div>
+        </div>
         <form method="POST" action="{{ url_for('customer_logout') }}" class="inline">
           <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
           <button type="submit" class="btn-outline-cyan px-3 py-2 rounded-lg text-sm"><i class="fa-solid fa-right-from-bracket mr-2"></i>Logout</button>

@@ -112,6 +112,17 @@ CREATE TABLE IF NOT EXISTS admin_notifications (
     read_at TIMESTAMP NULL
 );
 
+-- Customer notifications
+CREATE TABLE IF NOT EXISTS customer_notifications (
+    id SERIAL PRIMARY KEY,
+    customer_id INTEGER NOT NULL REFERENCES customers(id),
+    notification_type TEXT NOT NULL DEFAULT 'new_message',
+    notification_content TEXT NOT NULL,
+    is_read BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    read_at TIMESTAMP NULL
+);
+
 -- Indexes (safe to re-add)
 CREATE INDEX IF NOT EXISTS IX_orders_status ON orders(status);
 CREATE INDEX IF NOT EXISTS IX_orders_email ON orders(email);
@@ -122,6 +133,8 @@ CREATE INDEX IF NOT EXISTS IX_chat_messages_conversation_created ON chat_message
 CREATE INDEX IF NOT EXISTS IX_chat_messages_unread ON chat_messages(conversation_id, is_read, sender_role);
 CREATE INDEX IF NOT EXISTS IX_admin_notifications_admin_unread ON admin_notifications(admin_id, is_read);
 CREATE INDEX IF NOT EXISTS IX_admin_notifications_created ON admin_notifications(created_at);
+CREATE INDEX IF NOT EXISTS IX_customer_notifications_customer_unread ON customer_notifications(customer_id, is_read);
+CREATE INDEX IF NOT EXISTS IX_customer_notifications_created ON customer_notifications(created_at);
 
 -- Verify all tables exist
 SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name;

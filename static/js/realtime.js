@@ -16,6 +16,100 @@ function initNisanhoRealtime() {
   }
   window.__nisanhoSocket = socket;
 
+  let adminNotifUnreadCount = 0;
+  let customerNotifUnreadCount = 0;
+
+  async function loadCustomerNotifications() {
+    try {
+      const r = await fetch('/api/customer/notifications', { headers: { 'Accept': 'application/json' } });
+      const d = await r.json();
+      if (!d || !d.ok) return;
+      renderCustomerNotifications(d.notifications || []);
+      updateCustomerBadge(d.notifications ? d.notifications.filter(n => !n.is_read).length : 0);
+    } catch (e) {}
+  }
+
+  function renderCustomerNotifications(notifications) {
+    const list = document.getElementById('customer-notification-list');
+    if (!list) return;
+    if (!notifications || notifications.length === 0) {
+      list.innerHTML = '<div class="px-4 py-4 text-center text-sm text-slate-500">No notifications</div>';
+      return;
+    }
+    list.innerHTML = notifications.map(n => {
+      const isUnread = !n.is_read;
+      const date = n.created_at ? new Date(n.created_at).toLocaleString() : '';
+      const preview = (n.notification_content || '').length > 80 ? (n.notification_content || '').substring(0, 80) + '…' : (n.notification_content || '');
+      const typeLabel = getNotificationTypeLabel(n.notification_type);
+      return `
+        <div class="notification-item p-3 ${isUnread ? 'bg-slate-800/40 border-l-2 border-l-cyan-400' : 'bg-slate-900/30'} border-b border-slate-700/30 last:border-b-0 cursor-pointer hover:bg-slate-800/20 transition-colors" onclick="openCustomerNotification(${n.id})">
+          <div class="flex justify-between items-start gap-2">
+            <div class="flex-1 min-w-0">
+              <div class="flex items-baseline gap-2">
+                <div class="text-sm font-semibold text-slate-100 truncate">${typeLabel}</div>
+                <div class="text-[10px] text-slate-500">${date}</div>
+              </div>
+              <div class="text-sm text-slate-400 mt-1 truncate">${escapeHtml(preview)}</div>
+            </div>
+            ${isUnread ? '<div class="w-2 h-2 rounded-full bg-orange-500 flex-shrink-0"></div>' : ''}
+          </div>
+        </div>
+      `;
+    }).join('');
+  }
+
+  function getNotificationTypeLabel(type) {
+    switch (type) {
+      case 'order_approved': return '<i class="fa-solid fa-check-circle text-emerald-400 mr-1"></i>Order Approved';
+      case 'order_rejected': return '<i class="fa-solid fa-xmark-circle text-rose-400 mr-1"></i>Order Rejected';
+      case 'new_message': return '<i class="fa-solid fa-comment text-cyan-400 mr-1"></i>New Message';
+      default: return '<i class="fa-solid fa-bell text-orange-400 mr-1"></i>Notification';
+    }
+  }
+
+  function updateCustomerBadge(count) {
+    const badge = document.getElementById('customer-notification-badge');
+    if (!badge) return;
+    if (count > 0) {
+      badge.textContent = count;
+      badge.classList.remove('hidden');
+    } else {
+      badge.classList.add('hidden');
+    }
+  }
+
+  window.openCustomerNotification = async function(notificationId) {
+    const meta = document.querySelector('meta[name="csrf-token"]');
+    const csrf = meta ? meta.content : '';
+    try {
+      await fetch('/api/customer/notifications/' + notificationId + '/read', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf, 'Accept': 'application/json' }
+      });
+      loadCustomerNotifications();
+    } catch (e) {}
+  };
+
+  function playNotificationSound() {
+    try {
+      const AudioContext = window.AudioContext || window.webkitAudioContext;
+      if (AudioContext) {
+        const ctx = new AudioContext();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(800, ctx.currentTime);
+        osc.frequency.exponentialRampToValueAtTime(1200, ctx.currentTime + 0.1);
+        gain.gain.setValueAtTime(0.1, ctx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + 0.2);
+        osc.start();
+        osc.stop(ctx.currentTime + 0.2);
+      }
+    } catch (e) {}
+  }
+
   function toast(msg, kind) {
     let wrap = document.getElementById('toast-container');
     if (!wrap) {
@@ -57,11 +151,20 @@ function initNisanhoRealtime() {
   async function refreshUnread() {
     try {
       if (isAdmin) {
-        const r = await fetch('/api/chat/admin/unread-count', { headers: { 'Accept': 'application/json' } });
-        const d = await r.json();
-        if (d && d.ok) {
+        // Chat unread badge
+        const r1 = await fetch('/api/chat/admin/unread-count', { headers: { 'Accept': 'application/json' } });
+        const d1 = await r1.json();
+        if (d1 && d1.ok) {
           const b = document.getElementById('admin-chat-badge');
-          if (b) { b.textContent = d.count; b.classList.toggle('hidden', !d.count); }
+          if (b) { b.textContent = d1.count; b.classList.toggle('hidden', !d1.count); }
+        }
+        // Notification unread count + bell badge
+        const r2 = await fetch('/api/admin/notifications/unread-count', { headers: { 'Accept': 'application/json' } });
+        const d2 = await r2.json();
+        if (d2 && d2.ok) {
+          adminNotifUnreadCount = d2.count;
+          const badge = document.getElementById('notification-badge');
+          if (badge) { badge.textContent = d2.count; badge.classList.toggle('hidden', !d2.count); }
         }
       } else if (isCustomer) {
         const r = await fetch('/api/chat/customer/unread-count', { headers: { 'Accept': 'application/json' } });
@@ -70,8 +173,62 @@ function initNisanhoRealtime() {
           const b = document.getElementById('customer-chat-badge');
           if (b) { b.textContent = d.count; b.classList.toggle('hidden', !d.count); }
         }
+        // Customer notification unread count
+        const r2 = await fetch('/api/customer/notifications/unread-count', { headers: { 'Accept': 'application/json' } });
+        const d2 = await r2.json();
+        if (d2 && d2.ok) {
+          customerNotifUnreadCount = d2.count;
+          const badge = document.getElementById('customer-notification-badge');
+          if (badge) { badge.textContent = d2.count; badge.classList.toggle('hidden', !d2.count); }
+        }
       }
     } catch (e) {}
+  }
+
+  // Customer notification dropdown logic
+  function initCustomerNotificationDropdown() {
+    const bell = document.getElementById('customer-notification-bell');
+    const dropdown = document.getElementById('customer-notification-dropdown');
+    const badge = document.getElementById('customer-notification-badge');
+    const list = document.getElementById('customer-notification-list');
+    const markAllBtn = document.getElementById('customer-mark-all-read');
+    let dropdownOpen = false;
+
+    if (!bell || !dropdown) return;
+
+    bell.addEventListener('click', (e) => {
+      e.stopPropagation();
+      dropdownOpen = !dropdownOpen;
+      dropdown.classList.toggle('hidden', !dropdownOpen);
+      if (dropdownOpen) {
+        loadCustomerNotifications();
+      }
+    });
+
+    document.addEventListener('click', (e) => {
+      if (dropdownOpen && !dropdown.contains(e.target) && !bell.contains(e.target)) {
+        dropdown.classList.add('hidden');
+        dropdownOpen = false;
+      }
+    });
+
+    if (markAllBtn) {
+      markAllBtn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const meta = document.querySelector('meta[name="csrf-token"]');
+        const csrf = meta ? meta.content : '';
+        try {
+          const r = await fetch('/api/customer/notifications/read-all', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf, 'Accept': 'application/json' }
+          });
+          const d = await r.json();
+          if (d && d.ok) {
+            loadCustomerNotifications();
+          }
+        } catch (e) {}
+      });
+    };
   }
 
   socket.on('connect', () => {
@@ -122,6 +279,34 @@ function initNisanhoRealtime() {
     refreshUnread();
   });
 
+  socket.on('admin_notification', (data) => {
+    if (!isAdmin || !data) return;
+    adminNotifUnreadCount += 1;
+    const badge = document.getElementById('notification-badge');
+    if (badge) { badge.textContent = adminNotifUnreadCount; badge.classList.remove('hidden'); }
+    const customerName = data.customer_name || 'Customer';
+    toast(`New message from ${escapeHtml(customerName)}`, 'info');
+    playNotificationSound();
+    refreshUnread();
+  });
+
+  socket.on('customer_notification', (data) => {
+    if (!isCustomer || !data) return;
+    customerNotifUnreadCount += 1;
+    const badge = document.getElementById('customer-notification-badge');
+    if (badge) { badge.textContent = customerNotifUnreadCount; badge.classList.remove('hidden'); }
+    const content = data.content || 'New notification';
+    toast(content, 'info');
+    playNotificationSound();
+    refreshUnread();
+    // If dropdown is open, reload it
+    const dropdown = document.getElementById('customer-notification-dropdown');
+    if (dropdown && !dropdown.classList.contains('hidden')) {
+      // We'll just trigger a reload
+      loadCustomerNotifications();
+    }
+  });
+
   function wireForm(formId, inputId, postUrlFn) {
     const form = document.getElementById(formId);
     const input = document.getElementById(inputId);
@@ -153,6 +338,7 @@ function initNisanhoRealtime() {
   wireForm('admin-chat-form', 'admin-chat-input', (form) => '/api/chat/admin/conversations/' + form.dataset.conversationId + '/messages');
   wireForm('customer-chat-form', 'customer-chat-input', () => '/api/chat/customer/messages');
 
+  initCustomerNotificationDropdown();
   refreshUnread();
   setInterval(refreshUnread, 30000);
 }
