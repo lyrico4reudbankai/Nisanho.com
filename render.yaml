@@ -1,0 +1,49 @@
+services:
+  - type: web
+    name: nisanho
+    env: python
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn --worker-class gthread --workers 1 --threads 4 --bind 0.0.0.0:$PORT app:app
+    envVars:
+      - key: DB_TYPE
+        value: postgresql
+      - key: FLASK_SECRET_KEY
+        generateValue: true
+      - key: FLASK_DEBUG
+        value: "false"
+      - key: FLASK_HOST
+        value: "0.0.0.0"
+      - key: PUBLIC_BASE_URL
+        value: https://nisanho.com
+      - key: TRUST_PROXY
+        value: "true"
+      - key: PREFERRED_URL_SCHEME
+        value: https
+      - key: SESSION_COOKIE_SECURE
+        value: "true"
+      - key: SOCKETIO_CORS_ORIGINS
+        value: https://nisanho.com,https://www.nisanho.com
+      - key: RATELIMIT_STORAGE_URL
+        value: memory://
+      - key: RATELIMIT_DEFAULT
+        value: 200 per day
+      - key: RATELIMIT_LOGIN
+        value: 10 per minute
+      - key: RATELIMIT_REGISTER
+        value: 5 per minute
+      - key: MAIL_SERVER
+        value: smtp.gmail.com
+      - key: MAIL_PORT
+        value: 587
+      - key: MAIL_USE_TLS
+        value: "true"
+      - key: MAIL_USE_SSL
+        value: "false"
+      # The following must be set manually in Render dashboard (never auto-generated):
+      # - DATABASE_URL (from Neon production branch)
+      # - MAIL_USERNAME (your Gmail address)
+      # - MAIL_PASSWORD (Gmail App Password - 16 chars, no spaces)
+      # - MAIL_DEFAULT_SENDER (your Gmail address)
+    healthCheckPath: /
+    autoDeploy: true
