@@ -9,6 +9,10 @@ Secure by design:
 
 Usage:
     .venv/bin/python3 create_production_admin.py admin@nisanho.com
+    .venv/bin/python3 create_production_admin.py        # prompts for the email
+
+The email may be prompted interactively; the password is ALWAYS entered
+via a hidden prompt in your own terminal (never via chat or arguments).
 """
 
 import os
@@ -38,10 +42,16 @@ def fetch_connection_string() -> str:
 
 
 def main() -> int:
-    if len(sys.argv) != 2:
-        print("Usage: .venv/bin/python3 create_production_admin.py <admin-email>")
+    if len(sys.argv) > 2:
+        print("Usage: .venv/bin/python3 create_production_admin.py [admin-email]")
         return 2
-    email = sys.argv[1].strip().lower()
+    if len(sys.argv) == 2:
+        email = sys.argv[1].strip().lower()
+    else:
+        email = input("Admin email (username): ").strip().lower()
+    if not email:
+        print("ERROR: an admin email is required.")
+        return 2
 
     # Set env BEFORE importing app (app reads DB_TYPE/DATABASE_URL at import).
     os.environ["DB_TYPE"] = "postgresql"
@@ -80,7 +90,13 @@ def main() -> int:
               "via this bootstrap script.")
         return 1
 
-    appmod.create_admin_account(email)
+    try:
+        appmod.create_admin_account(email)
+    except ValueError as exc:
+        # Validation errors only (bad email, short/mismatched password,
+        # duplicate admin). Messages never contain the password.
+        print(f"ERROR: {exc}")
+        return 1
     print(f"SUCCESS: production admin created for {email}.")
     print("Store that password in a password manager. You can now log in at /admin/login.")
     return 0
