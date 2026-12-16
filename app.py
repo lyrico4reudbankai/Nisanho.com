@@ -8,7 +8,7 @@ import threading
 from datetime import datetime, timedelta
 from functools import wraps
 from getpass import getpass
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlencode
 
 import pyodbc
 import mysql.connector
@@ -1080,6 +1080,10 @@ def get_csrf_token():
     if not token:
         token = secrets.token_urlsafe(32)
         session["csrf_token"] = token
+    if not session.permanent:
+        # Persistent (8h, sliding) cookie so the token/session survives
+        # browser tab/app restarts instead of dying with the browser session.
+        session.permanent = True
     return token
 
 
@@ -1113,6 +1117,17 @@ def csrf_protect():
         if not token or not sent or not secrets.compare_digest(str(token), str(sent)):
             if request.path.startswith("/api/"):
                 return jsonify({"ok": False, "error": "Invalid or missing CSRF token."}), 400
+            # Auth forms: token/session may be stale (expired cookie, app
+            # restart, back-forward-cache page). Still reject the POST, but
+            # send the user back to a fresh form with an explanation instead
+            # of a bare 400 page; the fresh GET issues a valid token/cookie.
+            if request.path in {"/login", "/customer/register", "/admin/login", "/forgot-password"} or request.path.startswith("/reset-password/"):
+                flash("Your session has expired for security reasons. Please reload this page and try again.", "error")
+                target = request.path
+                nxt = request.args.get("next") or request.form.get("next")
+                if nxt and request.path in {"/login", "/admin/login"}:
+                    target = target + "?" + urlencode({"next": nxt})
+                return redirect(target)
             abort(400, description="Invalid or missing CSRF token.")
 
 
@@ -1462,10 +1477,16 @@ def forgot_password():
             flash("Please enter a valid email address.", "error")
             return render_template("customer/forgot_password.html"), 400
 
-        customer = fetch_one(
-            "SELECT id, email FROM dbo.customers WHERE LOWER(email) = LOWER(?) AND is_active = 1",
-            (email,),
-        )
+        if is_using_postgresql():
+            customer = fetch_one(
+                "SELECT id, email FROM dbo.customers WHERE LOWER(email) = LOWER(?) AND is_active = TRUE",
+                (email,),
+            )
+        else:
+            customer = fetch_one(
+                "SELECT id, email FROM dbo.customers WHERE LOWER(email) = LOWER(?) AND is_active = 1",
+                (email,),
+            )
         if customer:
             token = generate_password_reset_token(customer["id"], customer["email"])
             reset_url = url_for("reset_password", token=token, _external=True)

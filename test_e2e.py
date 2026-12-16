@@ -809,6 +809,155 @@ def test_send_email_timeout_enforced():
     print("✓ send_email fails fast on unreachable SMTP (no hang)")
 
 
+def test_csrf_login_token_validation():
+    print("\n=== Test: CSRF Token Validation on Login ===")
+    client = setup_test_client()
+    email = unique_email("csrf1")
+    register_customer(client, email)
+
+    # Missing token must be rejected (graceful redirect to fresh login page)
+    c2 = setup_test_client()
+    c2.get('/login')
+    resp = c2.post('/login', data={'email': email, 'password': 'TestPass123!'})
+    assert resp.status_code == 302 and '/login' in resp.location, resp.status_code
+
+    # Invalid token must be rejected the same way
+    c3 = setup_test_client()
+    c3.get('/login')
+    resp = c3.post('/login', data={
+        'email': email, 'password': 'TestPass123!', 'csrf_token': 'invalid-token-value',
+    })
+    assert resp.status_code == 302 and '/login' in resp.location, resp.status_code
+
+    # Valid token succeeds and the user is NOT redirected back to /login
+    c4 = setup_test_client()
+    c4.get('/login')
+    tok = get_csrf_token(c4)
+    resp = c4.post('/login', data={
+        'email': email, 'password': 'TestPass123!', 'csrf_token': tok,
+    })
+    assert resp.status_code == 302 and '/login' not in resp.location, resp.status_code
+    print("✓ Missing/invalid CSRF tokens rejected; valid token logs in")
+
+
+def test_csrf_expired_session_graceful_redirect():
+    print("\n=== Test: Expired Session Graceful Handling ===")
+    # Session A loads the login page and gets a token.
+    ca = setup_test_client()
+    ca.get('/login')
+    tok_a = get_csrf_token(ca)
+    assert tok_a
+
+    # Session B (no cookie — e.g. cookie invalidated by app restart) submits
+    # A's token: must be rejected gracefully with a fresh form + explanation,
+    # not a bare 400 page, and must NOT log anyone in.
+    cb = setup_test_client()
+    resp = cb.post('/login', data={
+        'email': 'probe@example.com', 'password': 'whatever', 'csrf_token': tok_a,
+    }, follow_redirects=True)
+    assert resp.status_code == 200, resp.status_code
+    assert b'session has expired' in resp.data.lower(), resp.data[:200]
+    with cb.session_transaction() as sess:
+        assert not sess.get('customer_id')
+
+    # The redirected fresh page carries a new valid token that works.
+    tok_b = get_csrf_token(cb)
+    assert tok_b and tok_b != tok_a
+    print("✓ Expired-session POST redirects to fresh form with message; new token issued")
+
+
+def test_login_page_refresh_keeps_valid_token():
+    print("\n=== Test: Login Page Refresh Keeps Valid Token ===")
+    client = setup_test_client()
+    email = unique_email("csrf2")
+    register_customer(client, email)
+    client.get('/login')
+    tok1 = get_csrf_token(client)
+    client.get('/login')
+    tok2 = get_csrf_token(client)
+    assert tok1 and tok1 == tok2, (tok1, tok2)
+    resp = client.post('/login', data={
+        'email': email, 'password': 'TestPass123!', 'csrf_token': tok2,
+    }, follow_redirects=True)
+    assert resp.status_code == 200
+    assert b'dashboard' in resp.data.lower() or b'welcome' in resp.data.lower()
+    # Session persists after login
+    with client.session_transaction() as sess:
+        assert sess.get('customer_id')
+    print("✓ Token stable across page refresh; login + session persistence work")
+
+
+def test_csrf_other_auth_forms():
+    print("\n=== Test: CSRF on Register/Admin Login/Forgot Forms ===")
+    # Registration without token -> graceful redirect back to register form
+    c = setup_test_client()
+    c.get('/customer/register')
+    resp = c.post('/customer/register', data={
+        'full_name': 'X', 'email': unique_email("csrf3"), 'password': 'TestPass123!',
+        'confirm_password': 'TestPass123!',
+    })
+    assert resp.status_code == 302 and '/customer/register' in resp.location, resp.status_code
+
+    # Admin login without token -> graceful redirect back to admin login
+    c = setup_test_client()
+    c.get('/admin/login')
+    resp = c.post('/admin/login', data={'email': TEST_ADMIN_EMAIL, 'password': TEST_ADMIN_PASSWORD})
+    assert resp.status_code == 302 and '/admin/login' in resp.location, resp.status_code
+
+    # Admin login with valid token works
+    c = setup_test_client()
+    resp = login_admin(c)
+    assert resp.status_code == 200, resp.status_code
+    with c.session_transaction() as sess:
+        assert sess.get('admin_id')
+
+    # Forgot-password without token -> graceful redirect; with token -> not 500
+    c = setup_test_client()
+    c.get('/forgot-password')
+    resp = c.post('/forgot-password', data={'email': 'probe@example.com'})
+    assert resp.status_code == 302 and '/forgot-password' in resp.location, resp.status_code
+    c = setup_test_client()
+    c.get('/forgot-password')
+    tok = get_csrf_token(c)
+    resp = c.post('/forgot-password', data={'email': 'probe@example.com', 'csrf_token': tok}, follow_redirects=True)
+    assert resp.status_code == 200, resp.status_code
+    print("✓ Register/admin/forgot forms enforce CSRF gracefully; admin valid login works")
+
+
+def test_login_over_https():
+    print("\n=== Test: Customer Login Over HTTPS ===")
+    import re as _re
+    base = 'https://nisanho.com'
+
+    def html_token(resp):
+        m = _re.search(rb'name="csrf_token" value="([^"]+)"', resp.data)
+        return m.group(1).decode() if m else None
+
+    client = setup_test_client()
+    email = unique_email("csrf4")
+    # Whole flow on the HTTPS host (session cookie is host-only; tokens are
+    # read from the HTML as a browser would submit them)
+    resp = client.get('/customer/register', base_url=base)
+    tok = html_token(resp)
+    assert tok, "no CSRF token on HTTPS register page"
+    resp = client.post('/customer/register', data={
+        'full_name': 'Test Customer', 'company_name': 'Test Company',
+        'email': email, 'phone': '+639171234567',
+        'password': 'TestPass123!', 'confirm_password': 'TestPass123!',
+        'csrf_token': tok,
+    }, base_url=base, follow_redirects=True)
+    assert resp.status_code == 200, resp.status_code
+    resp = client.get('/login', base_url=base)
+    tok = html_token(resp)
+    assert tok, "no CSRF token on HTTPS login page"
+    resp = client.post('/login', data={
+        'email': email, 'password': 'TestPass123!', 'csrf_token': tok,
+    }, base_url=base, follow_redirects=True)
+    assert resp.status_code == 200, resp.status_code
+    assert b'dashboard' in resp.data.lower() or b'welcome' in resp.data.lower(), resp.data[:200]
+    print("✓ Login flow works over HTTPS base URL")
+
+
 def run_all_tests():
     """Run all tests and report results."""
     # Setup test admin user
@@ -833,6 +982,11 @@ def run_all_tests():
         test_contact_reply_email_failure_saves,
         test_chat_via_socketio,
         test_send_email_timeout_enforced,
+        test_csrf_login_token_validation,
+        test_csrf_expired_session_graceful_redirect,
+        test_login_page_refresh_keeps_valid_token,
+        test_csrf_other_auth_forms,
+        test_login_over_https,
     ]
     
     passed = 0
