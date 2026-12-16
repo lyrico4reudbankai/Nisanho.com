@@ -5,6 +5,7 @@ import sys
 import sqlite3
 import html
 import threading
+import time
 from datetime import datetime, timedelta
 from functools import wraps
 from getpass import getpass
@@ -208,6 +209,104 @@ def get_postgresql_connection():
     return psycopg.connect(database_url, autocommit=False, connect_timeout=int(os.getenv("SQL_CONNECTION_TIMEOUT", "10")))
 
 
+# --- Per-thread connection pool ------------------------------------------------------
+# Every helper used to open+close a fresh connection per query. Against Neon
+# (TLS handshake + network RTT to a remote region) that dominated request
+# latency. Connections are now pooled per thread (small pool: nested helpers
+# still get their own connection, sequential helpers reuse warm ones).
+# Releasing a connection rolls back any open transaction (mirroring
+# close-without-commit) and returns it to the pool.
+_db_local = threading.local()
+_DB_IDLE_PING_SECONDS = 30
+_DB_POOL_MAX_IDLE = 4
+
+
+def _db_conn_usable(conn) -> bool:
+    try:
+        if getattr(conn, "closed", False):
+            return False
+        is_connected = getattr(conn, "is_connected", None)
+        if callable(is_connected) and not is_connected():
+            return False
+        open_attr = getattr(conn, "open", None)
+        if isinstance(open_attr, bool) and not open_attr:
+            return False
+    except Exception:
+        return False
+    return True
+
+
+def _db_pool_state():
+    idle = getattr(_db_local, "idle", None)
+    if idle is None:
+        idle = []
+        _db_local.idle = idle
+        _db_local.in_use = {}
+        _db_local.last_used = {}
+    return idle, _db_local.in_use, _db_local.last_used
+
+
+def _get_pooled_connection(factory):
+    idle, in_use, last_used = _db_pool_state()
+    while idle:
+        conn = idle.pop()
+        if not _db_conn_usable(conn):
+            try:
+                conn.close()
+            except Exception:
+                pass
+            continue
+        if time.monotonic() - last_used.get(id(conn), 0) > _DB_IDLE_PING_SECONDS:
+            try:
+                cur = conn.cursor()
+                cur.execute("SELECT 1")
+                cur.close()
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                continue
+        in_use[id(conn)] = conn
+        last_used[id(conn)] = time.monotonic()
+        return conn
+    conn = factory()
+    in_use[id(conn)] = conn
+    last_used[id(conn)] = time.monotonic()
+    return conn
+
+
+def _release_db_connection(conn):
+    if conn is None:
+        return
+    idle, in_use, last_used = _db_pool_state()
+    if id(conn) not in in_use:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        return
+    del in_use[id(conn)]
+    try:
+        conn.rollback()
+    except Exception:
+        last_used.pop(id(conn), None)
+        try:
+            conn.close()
+        except Exception:
+            pass
+        return
+    last_used[id(conn)] = time.monotonic()
+    if len(idle) < _DB_POOL_MAX_IDLE:
+        idle.append(conn)
+    else:
+        last_used.pop(id(conn), None)
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 def get_db_connection():
     """Get a database connection based on DB_TYPE environment variable."""
     global _DB_TYPE
@@ -217,15 +316,15 @@ def get_db_connection():
         try:
             if _DB_DRIVER == "pymysql":
                 _set_using_mariadb_pymysql(True)
-                return get_mariadb_connection_pymysql()
+                return _get_pooled_connection(get_mariadb_connection_pymysql)
             else:
-                return get_mariadb_connection()
+                return _get_pooled_connection(get_mariadb_connection)
         except Exception as e:
             app.logger.error(f"MariaDB connection failed: {e}")
             raise
     elif _DB_TYPE == "postgresql":
         _set_using_postgresql(True)
-        return get_postgresql_connection()
+        return _get_pooled_connection(get_postgresql_connection)
     elif _DB_TYPE == "sqlite":
         _set_using_sqlite(True)
         sqlite_path = os.getenv("SQLITE_DB_PATH", os.path.join(BASE_DIR, "nisanho_dev.db"))
@@ -424,7 +523,7 @@ def init_sqlite_db():
         """)
         conn.commit()
     finally:
-        conn.close()
+        _release_db_connection(conn)
 
 
 def init_admin_notifications_table():
@@ -463,7 +562,7 @@ def init_admin_notifications_table():
             app.logger.exception("Failed to init admin_notifications table")
         finally:
             if conn:
-                conn.close()
+                _release_db_connection(conn)
     elif is_using_sqlite():
         # Already handled in init_sqlite_db()
         pass
@@ -592,7 +691,7 @@ def init_admin_notifications_table():
             app.logger.exception("Failed to init PostgreSQL tables")
         finally:
             if conn:
-                conn.close()
+                _release_db_connection(conn)
 
 
 def create_admin_notification(admin_id: int, customer_id: int, message_id: int, content: str, notif_type: str = "new_message"):
@@ -623,7 +722,46 @@ def create_admin_notification(admin_id: int, customer_id: int, message_id: int, 
         return None
     finally:
         if conn:
-            conn.close()
+            _release_db_connection(conn)
+
+
+def create_admin_notifications_bulk(admin_ids, customer_id: int, message_id: int, content: str, notif_type: str = "new_message"):
+    """Insert one admin notification per admin on a single connection."""
+    if not admin_ids:
+        return 0
+    conn = None
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        params = [(aid, customer_id, message_id, notif_type, content) for aid in admin_ids]
+        if is_using_postgresql():
+            cur.executemany(
+                """
+                INSERT INTO admin_notifications (admin_id, customer_id, message_id, notification_type, notification_content, is_read, created_at)
+                VALUES (%s, %s, %s, %s, %s, FALSE, NOW())
+                """,
+                params,
+            )
+        else:
+            cur.executemany(
+                _translate_query(
+                    """
+                    INSERT INTO admin_notifications (admin_id, customer_id, message_id, notification_type, notification_content, is_read, created_at)
+                    VALUES (?, ?, ?, ?, ?, 0, NOW())
+                    """
+                ),
+                params,
+            )
+        conn.commit()
+        return len(params)
+    except Exception:
+        if conn:
+            conn.rollback()
+        app.logger.exception("Failed to create admin notifications (bulk)")
+        return 0
+    finally:
+        if conn:
+            _release_db_connection(conn)
 
 
 def get_admin_notifications(admin_id: int, limit: int = 50):
@@ -676,7 +814,7 @@ def mark_admin_notification_read(admin_id: int, notification_id: int) -> bool:
         return False
     finally:
         if conn:
-            conn.close()
+            _release_db_connection(conn)
 
 
 def mark_all_admin_notifications_read(admin_id: int) -> int:
@@ -702,7 +840,7 @@ def mark_all_admin_notifications_read(admin_id: int) -> int:
         return 0
     finally:
         if conn:
-            conn.close()
+            _release_db_connection(conn)
 
 def _translate_query(query: str) -> str:
     """Translate SQL Server syntax to SQLite/MariaDB/PostgreSQL for development."""
@@ -801,6 +939,84 @@ def send_email(to: str, subject: str, body: str, html: str = None) -> tuple[bool
     return False, str(err) if err is not None else "Unknown email error"
 
 
+def _update_contact_reply_email_status(reply_id, sent, error):
+    sent_at = datetime.utcnow() if sent else None
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        if is_using_postgresql():
+            cur.execute(
+                "UPDATE contact_message_replies SET email_sent = %s, email_error = %s, email_sent_at = %s WHERE id = %s",
+                (bool(sent), error, sent_at, reply_id),
+            )
+        else:
+            cur.execute(
+                _translate_query(
+                    "UPDATE contact_message_replies SET email_sent = ?, email_error = ?, email_sent_at = ? WHERE id = ?"
+                ),
+                (int(sent), error, sent_at, reply_id),
+            )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        app.logger.exception(f"Failed to update reply email status for reply {reply_id}")
+    finally:
+        _release_db_connection(conn)
+
+
+def _deliver_contact_reply_email_async(reply_id, to, subject, body, html_body):
+    """Send a contact-reply email in a background thread, then record status.
+
+    Email (SMTP) must never block saving/responding in the admin UI.
+    """
+    def _work():
+        with app.app_context():
+            try:
+                sent, err = send_email(to, subject, body, html_body)
+            except Exception as exc:  # noqa: BLE001
+                sent, err = False, str(exc)
+            _update_contact_reply_email_status(reply_id, sent, err)
+
+    threading.Thread(target=_work, daemon=True).start()
+
+
+def _save_contact_reply(message_id, admin_id, reply_content):
+    """Insert a contact_message_replies row (email pending); return its id."""
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        if is_using_postgresql():
+            cur.execute(
+                """
+                INSERT INTO contact_message_replies
+                (contact_message_id, admin_id, reply_content, email_sent, email_error, email_sent_at, created_at)
+                VALUES (%s, %s, %s, FALSE, NULL, NULL, NOW())
+                RETURNING id
+                """,
+                (message_id, admin_id, reply_content),
+            )
+            reply_id = cur.fetchone()[0]
+        else:
+            cur.execute(
+                _translate_query(
+                    """
+                    INSERT INTO contact_message_replies
+                    (contact_message_id, admin_id, reply_content, email_sent, email_error, email_sent_at, created_at)
+                    VALUES (?, ?, ?, 0, NULL, NULL, GETDATE())
+                    """
+                ),
+                (message_id, admin_id, reply_content),
+            )
+            reply_id = cur.lastrowid
+        conn.commit()
+        return reply_id
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        _release_db_connection(conn)
+
+
 def generate_password_reset_token(user_id: int, email: str) -> str:
     """Generate a signed password reset token valid for 1 hour."""
     return password_reset_serializer.dumps(
@@ -826,7 +1042,7 @@ def fetch_all(query, params=()):
         return rows_to_dicts(cur)
     finally:
         if conn:
-            conn.close()
+            _release_db_connection(conn)
 
 
 def fetch_one(query, params=()):
@@ -851,7 +1067,7 @@ def execute(query, params=(), commit=False):
         raise
     finally:
         if conn:
-            conn.close()
+            _release_db_connection(conn)
 
 
 def validate_order_payload(data):
@@ -960,7 +1176,15 @@ def table_has_column(table, column):
     return bool(row)
 
 
+_table_exists_cache = set()
+
+
 def table_exists(table):
+    # Positive results are cached for the process lifetime (schema changes
+    # are additive migrations + restart); avoids an INFORMATION_SCHEMA query
+    # (and, on Neon, a fresh round-trip) on every call.
+    if table in _table_exists_cache:
+        return True
     if is_using_sqlite():
         row = fetch_one(
             "SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name=?",
@@ -981,6 +1205,8 @@ def table_exists(table):
             "SELECT 1 AS ok FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA='dbo' AND TABLE_NAME=?",
             (table,),
         )
+    if row:
+        _table_exists_cache.add(table)
     return bool(row)
 
 
@@ -1062,7 +1288,7 @@ def create_admin_account(email):
         conn.rollback()
         raise
     finally:
-        conn.close()
+        _release_db_connection(conn)
 
 
 def login_required(view):
@@ -1445,7 +1671,7 @@ def customer_register():
                 conn.rollback()
                 raise
             finally:
-                conn.close()
+                _release_db_connection(conn)
         else:
             execute(
                 """
@@ -1556,7 +1782,7 @@ def reset_password(token):
             flash("An error occurred while resetting your password. Please try again.", "error")
         finally:
             if conn:
-                conn.close()
+                _release_db_connection(conn)
 
     return render_template("customer/reset_password.html", token=token)
 
@@ -1604,7 +1830,7 @@ def api_create_order():
         return jsonify({"ok": False, "error": "The order could not be saved. Please try again later."}), 500
     finally:
         if conn:
-            conn.close()
+            _release_db_connection(conn)
 
 
 @app.route("/api/tracking/<string:tracking_number>")
@@ -1701,7 +1927,7 @@ def api_create_contact_message():
         return jsonify({"ok": False, "error": "Your message could not be saved. Please try again later."}), 500
     finally:
         if conn:
-            conn.close()
+            _release_db_connection(conn)
 
 
 # ----------------------------------------------------------------------
@@ -2001,7 +2227,7 @@ def approve_order(order_id):
         flash("A database error prevented this order from being approved.", "error")
     finally:
         if conn:
-            conn.close()
+            _release_db_connection(conn)
     return redirect(url_for("admin_order_details", order_id=order_id))
 
 
@@ -2150,7 +2376,7 @@ def reject_order(order_id):
         flash("A database error prevented this order from being rejected.", "error")
     finally:
         if conn:
-            conn.close()
+            _release_db_connection(conn)
     return redirect(url_for("admin_order_details", order_id=order_id))
 
 
@@ -2294,99 +2520,56 @@ def admin_message_reply(message_id):
     admin_id = session.get("admin_id")
     admin_email = session.get("admin_email")
 
-    # Send email to customer
-    email_sent = False
-    email_error = None
-    email_sent_at = None
+    customer_email = msg["email"]
+    customer_name = msg["full_name"]
+    original_subject = msg["subject"] or "Your inquiry"
 
+    # Sanitize subject for email header (prevent header injection)
+    safe_subject = original_subject.replace("\n", " ").replace("\r", " ").strip()
+
+    # Build email content
+    safe_customer_name = html.escape(customer_name or "")
+    safe_admin_name = html.escape(admin_email or "Nisanho Team")
+    safe_reply_content = html.escape(reply_content)
+    safe_original_message = html.escape(msg["message"] or "")
+
+    subject = f"Re: {safe_subject}"
+    body = (
+        f"Dear {safe_customer_name},\n\n"
+        f"Thank you for contacting Nisanho Logistics. Our team has replied to your inquiry.\n\n"
+        f"--- Original Message ---\n"
+        f"Subject: {html.escape(original_subject)}\n"
+        f"Message: {safe_original_message}\n\n"
+        f"--- Reply from {safe_admin_name} ---\n"
+        f"{safe_reply_content}\n\n"
+        f"Best regards,\n"
+        f"Nisanho Logistics Team"
+    )
+    html_body = (
+        f"<p>Dear {safe_customer_name},</p>"
+        f"<p>Thank you for contacting Nisanho Logistics. Our team has replied to your inquiry.</p>"
+        f"<hr>"
+        f"<p><strong>Original Message:</strong></p>"
+        f"<p><strong>Subject:</strong> {html.escape(original_subject)}</p>"
+        f"<p><strong>Message:</strong> {safe_original_message}</p>"
+        f"<hr>"
+        f"<p><strong>Reply from {safe_admin_name}:</strong></p>"
+        f"<div style='white-space: pre-wrap;'>{safe_reply_content}</div>"
+        f"<hr>"
+        f"<p>Best regards,<br>Nisanho Logistics Team</p>"
+    )
+
+    # Save reply first, then send email in background: SMTP must never
+    # block (or lose) the admin's reply.
     try:
-        customer_email = msg["email"]
-        customer_name = msg["full_name"]
-        original_subject = msg["subject"] or "Your inquiry"
-
-        # Sanitize subject for email header (prevent header injection)
-        safe_subject = original_subject.replace("\n", " ").replace("\r", " ").strip()
-
-        # Build email content
-        safe_customer_name = html.escape(customer_name or "")
-        safe_admin_name = html.escape(admin_email or "Nisanho Team")
-        safe_reply_content = html.escape(reply_content)
-        safe_original_message = html.escape(msg["message"] or "")
-
-        subject = f"Re: {safe_subject}"
-        body = (
-            f"Dear {safe_customer_name},\n\n"
-            f"Thank you for contacting Nisanho Logistics. Our team has replied to your inquiry.\n\n"
-            f"--- Original Message ---\n"
-            f"Subject: {html.escape(original_subject)}\n"
-            f"Message: {safe_original_message}\n\n"
-            f"--- Reply from {safe_admin_name} ---\n"
-            f"{safe_reply_content}\n\n"
-            f"Best regards,\n"
-            f"Nisanho Logistics Team"
-        )
-        html_body = (
-            f"<p>Dear {safe_customer_name},</p>"
-            f"<p>Thank you for contacting Nisanho Logistics. Our team has replied to your inquiry.</p>"
-            f"<hr>"
-            f"<p><strong>Original Message:</strong></p>"
-            f"<p><strong>Subject:</strong> {html.escape(original_subject)}</p>"
-            f"<p><strong>Message:</strong> {safe_original_message}</p>"
-            f"<hr>"
-            f"<p><strong>Reply from {safe_admin_name}:</strong></p>"
-            f"<div style='white-space: pre-wrap;'>{safe_reply_content}</div>"
-            f"<hr>"
-            f"<p>Best regards,<br>Nisanho Logistics Team</p>"
-        )
-
-        email_sent, email_error = send_email(customer_email, subject, body, html_body)
-        email_sent_at = datetime.utcnow() if email_sent else None
-
-    except Exception as e:
-        email_error = str(e)
-        app.logger.exception(f"Failed to send reply email for message {message_id}")
-        email_sent_at = None
-
-    # Save reply to database
-    conn = None
-    try:
-        conn = get_db_connection()
-        cur = conn.cursor()
-        if is_using_postgresql():
-            cur.execute(
-                """
-                INSERT INTO contact_message_replies
-                (contact_message_id, admin_id, reply_content, email_sent, email_error, email_sent_at, created_at)
-                VALUES (%s, %s, %s, %s, %s, %s, NOW())
-                """,
-                (message_id, admin_id, reply_content, email_sent, email_error, email_sent_at),
-            )
-        else:
-            cur.execute(
-                _translate_query(
-                    """
-                    INSERT INTO contact_message_replies
-                    (contact_message_id, admin_id, reply_content, email_sent, email_error, email_sent_at, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, GETDATE())
-                    """
-                ),
-                (message_id, admin_id, reply_content, int(email_sent), email_error, email_sent_at),
-            )
-        conn.commit()
+        reply_id = _save_contact_reply(message_id, admin_id, reply_content)
     except Exception:
-        if conn:
-            conn.rollback()
         app.logger.exception(f"Failed to save reply for message {message_id}")
         flash("Failed to save reply. Please try again.", "error")
         return redirect(url_for("admin_message_detail", message_id=message_id))
-    finally:
-        if conn:
-            conn.close()
 
-    if email_sent:
-        flash("Reply sent successfully!", "success")
-    else:
-        flash(f"Reply saved but email failed to send: {email_error or 'Unknown error'}", "warning")
+    _deliver_contact_reply_email_async(reply_id, customer_email, subject, body, html_body)
+    flash("Reply saved! Email is sending in the background.", "success")
 
     return redirect(url_for("admin_message_detail", message_id=message_id))
 
@@ -2429,99 +2612,47 @@ def admin_message_reply_retry(message_id, reply_id):
     admin_email = session.get("admin_email")
     reply_content = reply["reply_content"]
 
-    # Retry sending email
-    email_sent = False
-    email_error = None
-    email_sent_at = None
+    customer_email = msg["email"]
+    customer_name = msg["full_name"]
+    original_subject = msg["subject"] or "Your inquiry"
 
-    try:
-        customer_email = msg["email"]
-        customer_name = msg["full_name"]
-        original_subject = msg["subject"] or "Your inquiry"
+    # Sanitize subject for email header (prevent header injection)
+    safe_subject = original_subject.replace("\n", " ").replace("\r", " ").strip()
 
-        # Sanitize subject for email header (prevent header injection)
-        safe_subject = original_subject.replace("\n", " ").replace("\r", " ").strip()
+    # Build email content
+    safe_customer_name = html.escape(customer_name or "")
+    safe_admin_name = html.escape(admin_email or "Nisanho Team")
+    safe_reply_content = html.escape(reply_content)
+    safe_original_message = html.escape(msg["message"] or "")
 
-        # Build email content
-        safe_customer_name = html.escape(customer_name or "")
-        safe_admin_name = html.escape(admin_email or "Nisanho Team")
-        safe_reply_content = html.escape(reply_content)
-        safe_original_message = html.escape(msg["message"] or "")
+    subject = f"Re: {safe_subject}"
+    body = (
+        f"Dear {safe_customer_name},\n\n"
+        f"Thank you for contacting Nisanho Logistics. Our team has replied to your inquiry.\n\n"
+        f"--- Original Message ---\n"
+        f"Subject: {html.escape(original_subject)}\n"
+        f"Message: {safe_original_message}\n\n"
+        f"--- Reply from {safe_admin_name} ---\n"
+        f"{safe_reply_content}\n\n"
+        f"Best regards,\n"
+        f"Nisanho Logistics Team"
+    )
+    html_body = (
+        f"<p>Dear {safe_customer_name},</p>"
+        f"<p>Thank you for contacting Nisanho Logistics. Our team has replied to your inquiry.</p>"
+        f"<hr>"
+        f"<p><strong>Original Message:</strong></p>"
+        f"<p><strong>Subject:</strong> {html.escape(original_subject)}</p>"
+        f"<p><strong>Message:</strong> {safe_original_message}</p>"
+        f"<hr>"
+        f"<p><strong>Reply from {safe_admin_name}:</strong></p>"
+        f"<div style='white-space: pre-wrap;'>{safe_reply_content}</div>"
+        f"<hr>"
+        f"<p>Best regards,<br>Nisanho Logistics Team</p>"
+    )
 
-        subject = f"Re: {safe_subject}"
-        body = (
-            f"Dear {safe_customer_name},\n\n"
-            f"Thank you for contacting Nisanho Logistics. Our team has replied to your inquiry.\n\n"
-            f"--- Original Message ---\n"
-            f"Subject: {html.escape(original_subject)}\n"
-            f"Message: {safe_original_message}\n\n"
-            f"--- Reply from {safe_admin_name} ---\n"
-            f"{safe_reply_content}\n\n"
-            f"Best regards,\n"
-            f"Nisanho Logistics Team"
-        )
-        html_body = (
-            f"<p>Dear {safe_customer_name},</p>"
-            f"<p>Thank you for contacting Nisanho Logistics. Our team has replied to your inquiry.</p>"
-            f"<hr>"
-            f"<p><strong>Original Message:</strong></p>"
-            f"<p><strong>Subject:</strong> {html.escape(original_subject)}</p>"
-            f"<p><strong>Message:</strong> {safe_original_message}</p>"
-            f"<hr>"
-            f"<p><strong>Reply from {safe_admin_name}:</strong></p>"
-            f"<div style='white-space: pre-wrap;'>{safe_reply_content}</div>"
-            f"<hr>"
-            f"<p>Best regards,<br>Nisanho Logistics Team</p>"
-        )
-
-        email_sent, email_error = send_email(customer_email, subject, body, html_body)
-        email_sent_at = datetime.utcnow() if email_sent else None
-
-    except Exception as e:
-        email_error = str(e)
-        app.logger.exception(f"Failed to retry reply email for message {message_id}")
-
-    # Update reply record with new email status
-    conn = None
-    try:
-        conn = get_db_connection()
-        cur = conn.cursor()
-        if is_using_postgresql():
-            cur.execute(
-                """
-                UPDATE contact_message_replies
-                SET email_sent = %s, email_error = %s, email_sent_at = %s
-                WHERE id = ? AND contact_message_id = ?
-                """,
-                (email_sent, email_error, email_sent_at, reply_id, message_id),
-            )
-        else:
-            cur.execute(
-                _translate_query(
-                    """
-                    UPDATE contact_message_replies
-                    SET email_sent = ?, email_error = ?, email_sent_at = ?
-                    WHERE id = ? AND contact_message_id = ?
-                    """
-                ),
-                (int(email_sent), email_error, email_sent_at, reply_id, message_id),
-            )
-        conn.commit()
-    except Exception:
-        if conn:
-            conn.rollback()
-        app.logger.exception(f"Failed to update reply for message {message_id}")
-        flash("Failed to update reply status. Please try again.", "error")
-        return redirect(url_for("admin_message_detail", message_id=message_id))
-    finally:
-        if conn:
-            conn.close()
-
-    if email_sent:
-        flash("Email sent successfully on retry!", "success")
-    else:
-        flash(f"Retry failed: {email_error or 'Unknown error'}", "error")
-
+    _deliver_contact_reply_email_async(reply_id, customer_email, subject, body, html_body)
+    flash("Email retry queued. Refresh in a moment to see the result.", "info")
     return redirect(url_for("admin_message_detail", message_id=message_id))
 
 
@@ -2578,7 +2709,7 @@ def ensure_conversation(customer_id: int):
         conn.rollback()
         # race: maybe created concurrently
         try:
-            conn.close()
+            _release_db_connection(conn)
         except Exception:
             pass
         conv = fetch_one("SELECT id, customer_id, created_at, updated_at, last_message_at FROM dbo.conversations WHERE customer_id=?", (customer_id,))
@@ -2586,7 +2717,7 @@ def ensure_conversation(customer_id: int):
             return conv
         raise
     else:
-        conn.close()
+        _release_db_connection(conn)
         return fetch_one("SELECT id, customer_id, created_at, updated_at, last_message_at FROM dbo.conversations WHERE id=?", (cid,))
 
 
@@ -2621,16 +2752,19 @@ def list_conversations_for_admin():
 
 
 def list_messages(conversation_id: int, limit: int = 200):
-    return fetch_all(
+    # Latest `limit` messages, oldest-first for display (index-friendly DESC scan).
+    rows = fetch_all(
         f"""
         SELECT id, conversation_id, sender_role, sender_id, sender_name, body, is_read, read_at, created_at
         FROM chat_messages
         WHERE conversation_id=?
-        ORDER BY created_at ASC, id ASC
+        ORDER BY created_at DESC, id DESC
         LIMIT {int(limit)}
         """,
         (conversation_id,),
     )
+    rows.reverse()
+    return rows
 
 
 def save_chat_message(conversation_id: int, sender_role: str, sender_id, sender_name: str, body: str):
@@ -2638,6 +2772,7 @@ def save_chat_message(conversation_id: int, sender_role: str, sender_id, sender_
     if not body:
         raise ValueError("Message cannot be empty.")
     conn = get_db_connection()
+    msg = None
     try:
         cur = conn.cursor()
         if is_using_postgresql():
@@ -2645,12 +2780,16 @@ def save_chat_message(conversation_id: int, sender_role: str, sender_id, sender_
                 _translate_query(
                     """
                     INSERT INTO dbo.chat_messages (conversation_id, sender_role, sender_id, sender_name, body, is_read, created_at)
-                    VALUES (%s, %s, %s, %s, %s, FALSE, NOW()) RETURNING id
+                    VALUES (%s, %s, %s, %s, %s, FALSE, NOW())
+                    RETURNING id, conversation_id, sender_role, sender_id, sender_name, body, is_read, read_at, created_at
                     """
                 ),
                 (conversation_id, sender_role, sender_id, sender_name, body),
             )
-            msg_id = cur.fetchone()[0]
+            row = cur.fetchone()
+            if row:
+                cols = [c[0] for c in cur.description]
+                msg = dict(zip(cols, row))
         else:
             cur.execute(
                 _translate_query(
@@ -2662,6 +2801,19 @@ def save_chat_message(conversation_id: int, sender_role: str, sender_id, sender_
                 (conversation_id, sender_role, sender_id, sender_name, body),
             )
             msg_id = cur.lastrowid
+            cur.execute(
+                _translate_query(
+                    "SELECT id, conversation_id, sender_role, sender_id, sender_name, body, is_read, read_at, created_at FROM dbo.chat_messages WHERE id=?"
+                ),
+                (msg_id,),
+            )
+            row = cur.fetchone()
+            if row:
+                if isinstance(row, dict):
+                    msg = row
+                else:
+                    cols = [c[0] for c in cur.description]
+                    msg = dict(zip(cols, row))
         cur.execute(
             _translate_query(
                 "UPDATE dbo.conversations SET updated_at=GETDATE(), last_message_at=GETDATE() WHERE id=?"
@@ -2673,11 +2825,7 @@ def save_chat_message(conversation_id: int, sender_role: str, sender_id, sender_
         conn.rollback()
         raise
     finally:
-        conn.close()
-    msg = fetch_one(
-        "SELECT id, conversation_id, sender_role, sender_id, sender_name, body, is_read, read_at, created_at FROM dbo.chat_messages WHERE id=(SELECT MAX(id) FROM dbo.chat_messages WHERE conversation_id=? AND sender_role=? AND body=?)",
-        (conversation_id, sender_role, body),
-    )
+        _release_db_connection(conn)
     if not msg:
         msg = fetch_one("SELECT TOP 1 id, conversation_id, sender_role, sender_id, sender_name, body, is_read, read_at, created_at FROM dbo.chat_messages WHERE conversation_id=? ORDER BY id DESC", (conversation_id,))
     return msg
@@ -2707,7 +2855,7 @@ def mark_messages_read(conversation_id: int, reader_role: str):
         conn.rollback()
         raise
     finally:
-        conn.close()
+        _release_db_connection(conn)
 
 
 def serialize_message(m):
@@ -2756,7 +2904,9 @@ def admin_chat():
             selected = conversations[0]
         messages = list_messages(selected['id'])
         mark_messages_read(selected['id'], 'admin')
-        conversations = list_conversations_for_admin()
+        for c in conversations:
+            if c['id'] == selected['id']:
+                c['unread_for_admin'] = 0
     return render_template('admin/chat.html', conversations=conversations, selected=selected, messages=messages)
 
 
@@ -2786,8 +2936,7 @@ def api_customer_chat_messages():
             admins = fetch_all("SELECT id FROM dbo.admin_users WHERE is_active = 1")
         customer_name = (cust or {}).get('full_name') or session.get('customer_email') or 'Customer'
         notif_content = f"New message from {customer_name}"
-        for admin in admins:
-            create_admin_notification(admin['id'], customer_id, msg['id'], notif_content)
+        create_admin_notifications_bulk([a['id'] for a in admins], customer_id, msg['id'], notif_content)
         socketio.emit('admin_notification', {
             'type': 'new_message',
             'customer_id': customer_id,
@@ -2820,19 +2969,7 @@ def api_admin_chat_messages(conversation_id):
     payload = {'conversation_id': conversation_id, 'message': serialize_message(msg)}
     socketio.emit('chat_message', payload, to='admins')
     socketio.emit('chat_message', payload, to=f"customer_{conv['customer_id']}")
-    # Send email notification to customer about admin reply
-    cust_email = conv.get('email')
-    cust_name = conv.get('full_name') or 'Customer'
-    if cust_email:
-        sent, err = send_email(
-            cust_email,
-            f"New Message from Admin on Your Order Conversation",
-            f"Dear {cust_name},\n\nYou have received a new reply from our support team regarding your conversation.\n\nMessage: {body}\n\nLog in to your account to view and respond.\n\nBest regards,\nNisanho Team",
-            html=f"<p>Dear {html.escape(cust_name or '')},</p><p>You have received a new reply from our support team regarding your conversation.</p><p><strong>Message:</strong> {html.escape(body)}</p><p>Log in to your account to view and respond.</p><p>Best regards,<br>Nisanho Team</p>",
-        )
-        if not sent:
-            app.logger.warning(f"Failed to send admin reply email to customer: {err}")
-    # Create customer notification record for admin reply
+    # Create customer notification record for admin reply (before email)
     try:
         create_customer_notification(
             conv['customer_id'],
@@ -2841,6 +2978,22 @@ def api_admin_chat_messages(conversation_id):
         )
     except Exception:
         app.logger.exception("Failed to create customer notification for admin reply.")
+    # Email notification in background: SMTP must never block the reply.
+    cust_email = conv.get('email')
+    cust_name = conv.get('full_name') or 'Customer'
+    if cust_email:
+        def _send_reply_email():
+            with app.app_context():
+                sent, err = send_email(
+                    cust_email,
+                    "New Message from Admin on Your Order Conversation",
+                    f"Dear {cust_name},\n\nYou have received a new reply from our support team regarding your conversation.\n\nMessage: {body}\n\nLog in to your account to view and respond.\n\nBest regards,\nNisanho Team",
+                    html=f"<p>Dear {html.escape(cust_name or '')},</p><p>You have received a new reply from our support team regarding your conversation.</p><p><strong>Message:</strong> {html.escape(body)}</p><p>Log in to your account to view and respond.</p><p>Best regards,<br>Nisanho Team</p>",
+                )
+                if not sent:
+                    app.logger.warning(f"Failed to send admin reply email to customer: {err}")
+
+        threading.Thread(target=_send_reply_email, daemon=True).start()
     return jsonify({'ok': True, **payload})
 
 
@@ -3007,7 +3160,7 @@ def api_customer_notifications_read_all():
         return jsonify({'ok': False}), 500
     finally:
         if conn:
-            conn.close()
+            _release_db_connection(conn)
 
 
 def mark_customer_notification_read(customer_id: int, notification_id: int) -> bool:
@@ -3044,7 +3197,7 @@ def mark_customer_notification_read(customer_id: int, notification_id: int) -> b
         return False
     finally:
         if conn:
-            conn.close()
+            _release_db_connection(conn)
 
 
 def create_customer_notification(customer_id: int, content: str, notif_type: str = "new_message") -> int | None:
@@ -3083,7 +3236,7 @@ def create_customer_notification(customer_id: int, content: str, notif_type: str
         return None
     finally:
         if conn:
-            conn.close()
+            _release_db_connection(conn)
 
 
 # Socket.IO
@@ -3132,19 +3285,7 @@ def on_chat_send(data):
         socketio.emit('chat_message', payload, to=f'chat_{conv_id}')
         socketio.emit('chat_message', payload, to=f"customer_{conv['customer_id']}")
         socketio.emit('chat_message', payload, to='admins')
-        # Send email notification to customer about admin reply via Socket.IO
-        cust_email = conv.get('email')
-        cust_name = conv.get('full_name') or 'Customer'
-        if cust_email:
-            sent, err = send_email(
-                cust_email,
-                f"New Message from Admin on Your Order Conversation",
-                f"Dear {cust_name},\n\nYou have received a new reply from our support team regarding your conversation.\n\nMessage: {body}\n\nLog in to your account to view and respond.\n\nBest regards,\nNisanho Team",
-                html=f"<p>Dear {cust_name},</p><p>You have received a new reply from our support team regarding your conversation.</p><p><strong>Message:</strong> {body}</p><p>Log in to your account to view and respond.</p><p>Best regards,<br>Nisanho Team</p>",
-            )
-            if not sent:
-                app.logger.warning(f"Failed to send admin reply email via Socket.IO: {err}")
-        # Create customer notification record for admin reply via Socket.IO
+        # Create customer notification record for admin reply (before email)
         try:
             create_customer_notification(
                 conv['customer_id'],
@@ -3153,6 +3294,22 @@ def on_chat_send(data):
             )
         except Exception:
             app.logger.exception("Failed to create customer notification via Socket.IO.")
+        # Email notification in background: SMTP must never block messaging.
+        cust_email = conv.get('email')
+        cust_name = conv.get('full_name') or 'Customer'
+        if cust_email:
+            def _send_reply_email_socket():
+                with app.app_context():
+                    sent, err = send_email(
+                        cust_email,
+                        "New Message from Admin on Your Order Conversation",
+                        f"Dear {cust_name},\n\nYou have received a new reply from our support team regarding your conversation.\n\nMessage: {body}\n\nLog in to your account to view and respond.\n\nBest regards,\nNisanho Team",
+                        html=f"<p>Dear {html.escape(cust_name or '')},</p><p>You have received a new reply from our support team regarding your conversation.</p><p><strong>Message:</strong> {html.escape(body)}</p><p>Log in to your account to view and respond.</p><p>Best regards,<br>Nisanho Team</p>",
+                    )
+                    if not sent:
+                        app.logger.warning(f"Failed to send admin reply email via Socket.IO: {err}")
+
+            threading.Thread(target=_send_reply_email_socket, daemon=True).start()
         # Emit customer notification for new admin message via Socket.IO
         try:
             socketio.emit("customer_notification", {
@@ -3181,8 +3338,7 @@ def on_chat_send(data):
                 admins = fetch_all("SELECT id FROM dbo.admin_users WHERE is_active = 1")
             customer_name = (cust or {}).get('full_name') or session.get('customer_email') or 'Customer'
             notif_content = f"New message from {customer_name}"
-            for admin in admins:
-                create_admin_notification(admin['id'], customer_id, msg['id'], notif_content)
+            create_admin_notifications_bulk([a['id'] for a in admins], customer_id, msg['id'], notif_content)
             socketio.emit('admin_notification', {
                 'type': 'new_message',
                 'customer_id': customer_id,

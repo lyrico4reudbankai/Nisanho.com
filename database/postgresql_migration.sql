@@ -131,6 +131,7 @@ CREATE INDEX IF NOT EXISTS IX_orders_submission_date ON orders(submission_date D
 CREATE INDEX IF NOT EXISTS IX_customers_email ON customers(email);
 CREATE INDEX IF NOT EXISTS IX_chat_messages_conversation_created ON chat_messages(conversation_id, created_at);
 CREATE INDEX IF NOT EXISTS IX_chat_messages_unread ON chat_messages(conversation_id, is_read, sender_role);
+CREATE INDEX IF NOT EXISTS IX_chat_messages_unread_global ON chat_messages(sender_role, is_read);
 CREATE INDEX IF NOT EXISTS IX_admin_notifications_admin_unread ON admin_notifications(admin_id, is_read);
 CREATE INDEX IF NOT EXISTS IX_admin_notifications_created ON admin_notifications(created_at);
 CREATE INDEX IF NOT EXISTS IX_customer_notifications_customer_unread ON customer_notifications(customer_id, is_read);

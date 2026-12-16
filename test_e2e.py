@@ -375,6 +375,50 @@ def test_admin_chat_reply():
     finally:
         conn.close()
 
+def test_admin_chat_reply_nonblocking_email():
+    print("\n=== Test: Admin Chat Reply Not Blocked by SMTP ===")
+    import os as _os, time as _time
+    client = setup_test_client()
+    email = unique_email("perf")
+    register_customer(client, email)
+    login_customer(client, email)
+    with client.session_transaction() as sess:
+        tok = sess.get('csrf_token')
+    resp = client.post('/api/chat/customer/messages', json={'body': 'hi', 'csrf_token': tok}, follow_redirects=True)
+    conv_id = resp.get_json()['conversation_id']
+
+    admin_client = setup_test_client()
+    login_admin(admin_client)
+    with admin_client.session_transaction() as sess:
+        atok = sess.get('csrf_token')
+
+    old_srv = app.config.get('MAIL_SERVER')
+    old_env = _os.environ.get('MAIL_TIMEOUT_SECONDS')
+    _os.environ['MAIL_TIMEOUT_SECONDS'] = '12'
+    app.config['MAIL_SERVER'] = '10.255.255.1'
+    try:
+        start = _time.time()
+        resp = admin_client.post(f'/api/chat/admin/conversations/{conv_id}/messages', json={
+            'body': 'reply while SMTP unreachable', 'csrf_token': atok,
+        }, follow_redirects=True)
+        elapsed = _time.time() - start
+    finally:
+        app.config['MAIL_SERVER'] = old_srv
+        if old_env is None:
+            _os.environ.pop('MAIL_TIMEOUT_SECONDS', None)
+        else:
+            _os.environ['MAIL_TIMEOUT_SECONDS'] = old_env
+    assert resp.status_code == 200, resp.status_code
+    assert resp.get_json().get('ok')
+    # A synchronous email attempt would wait the full 12s blackhole timeout;
+    # remote-PostgreSQL query latency gets a wider (still discriminating) bound.
+    threshold = 10 if is_using_postgresql() else 2.5
+    assert elapsed < threshold, f"admin reply blocked on SMTP for {elapsed:.1f}s"
+    # Message + customer notification still persisted immediately
+    assert get_customer_notification_id(email)
+    print(f"✓ Admin reply returned in {elapsed:.2f}s despite unreachable SMTP")
+
+
 def test_mark_one_read():
     print("\n=== Test: Mark One Notification Read ===")
     client = setup_test_client()
@@ -682,18 +726,25 @@ def test_contact_message_view_and_reply():
     assert r.status_code == 200
     assert b'Thanks, here is your quote follow-up.' in r.data
 
-    conn = get_db_connection()
-    try:
-        cur = _dict_cursor(conn)
-        cur.execute(
-            _translate_query("SELECT email_sent, email_error FROM dbo.contact_message_replies WHERE contact_message_id = ? ORDER BY id DESC"),
-            (mid,)
-        )
-        row = cur.fetchone()
-        assert row, "reply row not saved"
-        assert row['email_sent'] in (1, True), row
-    finally:
-        conn.close()
+    # Email is delivered in a background thread; poll briefly for status.
+    import time as _time
+    row = None
+    for _ in range(50):
+        conn = get_db_connection()
+        try:
+            cur = _dict_cursor(conn)
+            cur.execute(
+                _translate_query("SELECT email_sent, email_error FROM dbo.contact_message_replies WHERE contact_message_id = ? ORDER BY id DESC"),
+                (mid,)
+            )
+            row = cur.fetchone()
+        finally:
+            conn.close()
+        if row and row['email_sent'] in (1, True):
+            break
+        _time.sleep(0.1)
+    assert row, "reply row not saved"
+    assert row['email_sent'] in (1, True), row
     print("✓ Contact View Message + Reply works and reply persisted")
 
 
@@ -721,19 +772,26 @@ def test_contact_reply_email_failure_saves():
         }, follow_redirects=True)
     assert r.status_code == 200, f"reply POST: {r.status_code}"
 
-    conn = get_db_connection()
-    try:
-        cur = _dict_cursor(conn)
-        cur.execute(
-            _translate_query("SELECT email_sent, email_error FROM dbo.contact_message_replies WHERE contact_message_id = ? ORDER BY id DESC"),
-            (mid,)
-        )
-        row = cur.fetchone()
-        assert row, "reply must be saved even when email fails"
-        assert row['email_sent'] in (0, False), row
-        assert row['email_error'], "email_error must be recorded for retry"
-    finally:
-        conn.close()
+    # Reply is saved immediately; email failure is recorded asynchronously.
+    import time as _time
+    row = None
+    for _ in range(50):
+        conn = get_db_connection()
+        try:
+            cur = _dict_cursor(conn)
+            cur.execute(
+                _translate_query("SELECT email_sent, email_error FROM dbo.contact_message_replies WHERE contact_message_id = ? ORDER BY id DESC"),
+                (mid,)
+            )
+            row = cur.fetchone()
+        finally:
+            conn.close()
+        if row and row['email_error']:
+            break
+        _time.sleep(0.1)
+    assert row, "reply must be saved even when email fails"
+    assert row['email_sent'] in (0, False), row
+    assert row['email_error'], "email_error must be recorded for retry"
     print("✓ Contact reply persisted with email_error recorded (retryable)")
 
 
@@ -970,6 +1028,7 @@ def run_all_tests():
         test_admin_order_approval,
         test_admin_order_rejection,
         test_admin_chat_reply,
+        test_admin_chat_reply_nonblocking_email,
         test_mark_one_read,
         test_mark_all_read,
         test_customer_notification_isolation,

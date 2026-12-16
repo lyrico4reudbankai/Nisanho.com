@@ -420,11 +420,20 @@ function initNisanhoRealtime() {
     const form = document.getElementById(formId);
     const input = document.getElementById(inputId);
     if (!form || !input) return;
+    const submitBtn = form.querySelector('button[type="submit"], input[type="submit"]');
+    const originalBtnHtml = submitBtn ? submitBtn.innerHTML : null;
+    let sending = false;
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
+      if (sending) return; // prevent duplicate sends on double-click/Enter spam
       const body = (input.value || '').trim();
       if (!body) return;
       const url = postUrlFn(form);
+      sending = true;
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.innerHTML = '<i class="fa-solid fa-paper-plane mr-2"></i>Sending…';
+      }
       try {
         const r = await fetch(url, {
           method: 'POST',
@@ -436,11 +445,19 @@ function initNisanhoRealtime() {
           input.value = '';
           appendChatMessage(d.message, isAdmin ? 'admin' : 'customer');
           if (isAdmin) softRefreshConversationList();
+          toast('Message sent', 'success');
         } else {
           toast((d && d.error) || 'Failed to send message.', 'error');
         }
       } catch (err) {
-        toast('Failed to send message.', 'error');
+        toast('Failed to send message. Check your connection and try again — your text is kept.', 'error');
+      } finally {
+        sending = false;
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          if (originalBtnHtml !== null) submitBtn.innerHTML = originalBtnHtml;
+        }
+        input.focus();
       }
     });
   }
@@ -448,10 +465,17 @@ function initNisanhoRealtime() {
   wireForm('admin-chat-form', 'admin-chat-input', (form) => '/api/chat/admin/conversations/' + form.dataset.conversationId + '/messages');
   wireForm('customer-chat-form', 'customer-chat-input', () => '/api/chat/customer/messages');
 
+  let pollTick = 0;
   async function pollFallback() {
-    await refreshUnread();
-    if (socket && socket.connected) return;
+    pollTick += 1;
+    if (socket && socket.connected) {
+      // Live socket is primary; badges are a safety net. Poll them less
+      // often while connected to cut unnecessary requests.
+      if (pollTick % 3 === 1) await refreshUnread();
+      return;
+    }
     // Socket.IO disconnected (e.g. Render Free spin-down): sync via REST.
+    await refreshUnread();
     syncChatHistory();
     if (isAdmin) { softRefreshOrdersSection(); softRefreshConversationList(); }
   }
