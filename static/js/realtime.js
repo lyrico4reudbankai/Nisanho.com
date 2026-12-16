@@ -10,7 +10,13 @@ function initNisanhoRealtime() {
 
   let socket;
   try {
-    socket = io({ transports: ['websocket', 'polling'], timeout: 5000, reconnectionAttempts: 5 });
+    socket = io({
+      transports: ['websocket', 'polling'],
+      timeout: 20000,
+      reconnectionAttempts: Infinity,
+      reconnectionDelay: 1000,
+      reconnectionDelayMax: 5000
+    });
   } catch (e) {
     return;
   }
@@ -231,6 +237,13 @@ function initNisanhoRealtime() {
     };
   }
 
+  socket.on('reconnect', () => {
+    // Catch up on anything missed while disconnected (e.g. Render spin-down).
+    refreshUnread();
+    syncChatHistory();
+    if (isAdmin) { softRefreshOrdersSection(); softRefreshConversationList(); }
+  });
+
   socket.on('connect', () => {
     if (isAdmin) socket.emit('join_chat', {});
     // join specific chat room if on chat page
@@ -240,15 +253,104 @@ function initNisanhoRealtime() {
     if (aform && aform.dataset.conversationId) socket.emit('join_chat', { conversation_id: Number(aform.dataset.conversationId) });
   });
 
+  function prependOrderRow(data) {
+    const tbody = document.getElementById('orders-tbody') || document.querySelector('.admin-table tbody');
+    if (!tbody || !data || !data.id) return false;
+    if (tbody.querySelector('[data-order-id="' + data.id + '"]')) return true;
+    const tr = document.createElement('tr');
+    tr.dataset.orderId = data.id;
+    const meta = document.querySelector('meta[name="csrf-token"]');
+    const tok = meta ? meta.content : '';
+    const esc = escapeHtml;
+    tr.innerHTML =
+      '<td>#' + esc(data.id) + '</td>' +
+      '<td class="tracking-mono text-cyan-300"><a href="/admin/orders/' + esc(data.id) + '" class="hover:underline">' + esc(data.tracking_number || '-') + '</a></td>' +
+      '<td><div class="font-medium text-slate-100">' + esc(data.full_name || '') + '</div></td>' +
+      '<td class="text-sm"><div>' + esc(data.email || '') + '</div><div class="text-slate-400">-</div></td>' +
+      '<td class="text-sm"><div>' + esc(data.service_required || '-') + '</div><div class="text-slate-400">' + esc(data.origin || '-') + ' → ' + esc(data.destination || '-') + '</div></td>' +
+      '<td><span class="status-pill status-pending">pending</span></td>' +
+      '<td class="text-sm">' + esc(data.submission_date || '') + '</td>' +
+      '<td><div class="flex flex-wrap gap-2">' +
+      '<a href="/admin/orders/' + esc(data.id) + '" class="btn-outline-cyan px-3 py-1.5 rounded-md text-xs font-semibold">View</a>' +
+      '<form method="POST" action="/admin/orders/' + esc(data.id) + '/approve" onsubmit="return confirm(\'Approve order #' + esc(data.id) + '?\')">' +
+      '<input type="hidden" name="csrf_token" value="' + esc(tok) + '">' +
+      '<button type="submit" class="btn-cyan px-3 py-1.5 rounded-md text-xs font-semibold">Approve</button></form>' +
+      '<button type="button" class="px-3 py-1.5 rounded-md text-xs font-semibold border border-rose-400/40 text-rose-300 bg-rose-500/10 hover:bg-rose-500/20" onclick="confirmReject(' + esc(data.id) + ', \'#' + esc(data.id) + '\')">Reject</button>' +
+      '<form id="reject-form-' + esc(data.id) + '" method="POST" action="/admin/orders/' + esc(data.id) + '/reject" class="hidden">' +
+      '<input type="hidden" name="csrf_token" value="' + esc(tok) + '">' +
+      '<input type="hidden" name="rejection_reason" id="reject-reason-' + esc(data.id) + '"></form>' +
+      '</div></td>';
+    if (tbody.firstChild) tbody.insertBefore(tr, tbody.firstChild);
+    else tbody.appendChild(tr);
+    const empty = tbody.parentElement.querySelector('.empty-state');
+    if (empty) empty.remove();
+    return true;
+  }
+
+  function bumpPendingStat() {
+    const el = document.getElementById('stat-pending');
+    if (!el) return;
+    const n = parseInt(el.textContent, 10);
+    if (!isNaN(n)) el.textContent = n + 1;
+  }
+
+  async function softRefreshOrdersSection() {
+    const tbody = document.getElementById('orders-tbody') || document.querySelector('.admin-table tbody');
+    const statEl = document.getElementById('stat-pending');
+    if (!tbody && !statEl) return;
+    try {
+      const r = await fetch(window.location.pathname + window.location.search, { headers: { 'Accept': 'text/html' } });
+      const html = await r.text();
+      const doc = new DOMParser().parseFromString(html, 'text/html');
+      const freshTbody = doc.getElementById('orders-tbody') || doc.querySelector('.admin-table tbody');
+      if (tbody && freshTbody && freshTbody.innerHTML !== tbody.innerHTML) {
+        tbody.innerHTML = freshTbody.innerHTML;
+      }
+      const freshStat = doc.getElementById('stat-pending');
+      if (statEl && freshStat) statEl.textContent = freshStat.textContent;
+    } catch (e) {}
+  }
+
+  async function softRefreshConversationList() {
+    if (!isAdmin) return;
+    const list = document.getElementById('conversation-list');
+    if (!list) return;
+    try {
+      const r = await fetch('/admin/chat', { headers: { 'Accept': 'text/html' } });
+      const html = await r.text();
+      const doc = new DOMParser().parseFromString(html, 'text/html');
+      const fresh = doc.getElementById('conversation-list');
+      if (fresh) list.innerHTML = fresh.innerHTML;
+    } catch (e) {}
+  }
+
+  async function syncChatHistory() {
+    const box = document.getElementById('chat-messages');
+    if (!box) return;
+    const aform = document.getElementById('admin-chat-form');
+    const convId = aform ? Number(aform.dataset.conversationId) : (box.dataset.conversationId ? Number(box.dataset.conversationId) : null);
+    if (!convId) return;
+    try {
+      let url;
+      if (isAdmin) url = '/api/chat/admin/conversations/' + convId + '/messages';
+      else if (isCustomer) url = '/api/chat/customer/messages';
+      else return;
+      const r = await fetch(url, { headers: { 'Accept': 'application/json' } });
+      const d = await r.json();
+      if (d && d.ok && Array.isArray(d.messages)) {
+        d.messages.forEach((m) => appendChatMessage(m, isAdmin ? 'admin' : 'customer'));
+      }
+    } catch (e) {}
+  }
+
   socket.on('order_created', (data) => {
     if (!isAdmin) return;
     toast('New order #' + (data && data.id) + ' from ' + (data && data.full_name) + ' (' + (data && data.tracking_number) + ')', 'info');
-    // if on orders page, prepend row softly by reloading section would be heavy; prefer lightweight indicator + optional reload buttonless refresh
     const badge = document.getElementById('orders-live-indicator');
     if (badge) badge.classList.remove('hidden');
-    if (location.pathname.indexOf('/admin/orders') === 0 || location.pathname === '/admin') {
-      // quick non-disruptive refresh after short delay
-      setTimeout(() => { if (document.visibilityState === 'visible') location.reload(); }, 1200);
+    bumpPendingStat();
+    if (!prependOrderRow(data)) {
+      // Not on an orders list view; counts/badges already updated above.
     }
   });
 
@@ -256,8 +358,12 @@ function initNisanhoRealtime() {
     if (!data) return;
     if (isAdmin) toast('Order #' + data.id + ' is now ' + data.status, 'info');
     if (isCustomer) toast('Your order ' + (data.tracking_number || ('#' + data.id)) + ' is now ' + data.status, 'success');
-    if (location.pathname.indexOf('/admin/orders') === 0 || location.pathname.indexOf('/customer') === 0) {
-      setTimeout(() => { if (document.visibilityState === 'visible') location.reload(); }, 1000);
+    const pill = document.querySelector('[data-order-status-for="' + data.id + '"]');
+    if (pill) {
+      pill.textContent = data.status;
+      pill.className = 'status-pill status-' + data.status;
+    } else if (isAdmin) {
+      softRefreshOrdersSection();
     }
   });
 
@@ -273,7 +379,10 @@ function initNisanhoRealtime() {
       if (isCustomer) fetch('/api/chat/customer/messages', { headers: { 'Accept': 'application/json' } }).catch(()=>{});
     } else {
       // notify about messages in other conversations/pages
-      if (isAdmin && msg.sender_role === 'customer') toast('New chat message from customer', 'info');
+      if (isAdmin && msg.sender_role === 'customer') {
+        toast('New chat message from customer', 'info');
+        softRefreshConversationList();
+      }
       if (isCustomer && msg.sender_role === 'admin') toast('New message from Nisanho admin', 'info');
     }
     refreshUnread();
@@ -326,6 +435,7 @@ function initNisanhoRealtime() {
         if (d && d.ok && d.message) {
           input.value = '';
           appendChatMessage(d.message, isAdmin ? 'admin' : 'customer');
+          if (isAdmin) softRefreshConversationList();
         } else {
           toast((d && d.error) || 'Failed to send message.', 'error');
         }
@@ -338,9 +448,17 @@ function initNisanhoRealtime() {
   wireForm('admin-chat-form', 'admin-chat-input', (form) => '/api/chat/admin/conversations/' + form.dataset.conversationId + '/messages');
   wireForm('customer-chat-form', 'customer-chat-input', () => '/api/chat/customer/messages');
 
+  async function pollFallback() {
+    await refreshUnread();
+    if (socket && socket.connected) return;
+    // Socket.IO disconnected (e.g. Render Free spin-down): sync via REST.
+    syncChatHistory();
+    if (isAdmin) { softRefreshOrdersSection(); softRefreshConversationList(); }
+  }
+
   initCustomerNotificationDropdown();
   refreshUnread();
-  setInterval(refreshUnread, 30000);
+  setInterval(pollFallback, 15000);
 }
 
 if (document.readyState === "loading") {

@@ -33,7 +33,7 @@
           <div class="card-body grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm">
             <div><div class="label">Order ID</div><div>#{{ order.id }}</div></div>
             <div><div class="label">Tracking Number</div><div class="tracking-mono text-cyan-300">{{ order.tracking_number or '-' }}</div></div>
-            <div><div class="label">Status</div><span class="status-pill status-{{ order.status }}">{{ order.status }}</span></div>
+            <div><div class="label">Status</div><span class="status-pill status-{{ order.status }}" data-order-status-for="{{ order.id }}">{{ order.status }}</span></div>
             <div><div class="label">Service Required</div><div>{{ order.service_required or '-' }}</div></div>
             <div><div class="label">Shipping Method</div><div>{{ order.shipping_method or '-' }}</div></div>
             <div><div class="label">Origin</div><div>{{ order.origin or '-' }}</div></div>

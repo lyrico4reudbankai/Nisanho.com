@@ -4,6 +4,7 @@ import secrets
 import sys
 import sqlite3
 import html
+import threading
 from datetime import datetime, timedelta
 from functools import wraps
 from getpass import getpass
@@ -757,14 +758,47 @@ def _translate_query(query: str) -> str:
 
 
 def send_email(to: str, subject: str, body: str, html: str = None) -> tuple[bool, str | None]:
-    """Send an email via Flask-Mail. Returns (success, error_message)."""
+    """Send an email via Flask-Mail with a hard timeout.
+
+    Returns (success, error_message). The SMTP send runs in a daemon
+    thread joined with a timeout (MAIL_TIMEOUT_SECONDS, default 15s)
+    so a blocked/unreachable SMTP port (e.g. Render Free blocks
+    25/465/587) can never hang a web request or exhaust workers.
+    """
+    try:
+        timeout = float(os.getenv("MAIL_TIMEOUT_SECONDS", "15"))
+    except (TypeError, ValueError):
+        timeout = 15.0
+    if timeout <= 0:
+        timeout = 15.0
     try:
         msg = Message(subject=subject, recipients=[to], body=body, html=html)
-        mail.send(msg)
-        return True, None
     except Exception as e:
-        app.logger.exception(f"Failed to send email to {to}")
+        app.logger.exception(f"Failed to build email for {to}")
         return False, str(e)
+
+    outcome: dict = {}
+
+    def _send() -> None:
+        try:
+            with app.app_context():
+                mail.send(msg)
+            outcome["ok"] = True
+        except Exception as exc:  # noqa: BLE001 - reported to caller
+            outcome["ok"] = False
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=_send, daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive():
+        app.logger.warning(f"Email send timed out after {timeout}s for {to}")
+        return False, f"SMTP timeout after {int(timeout)}s"
+    if outcome.get("ok"):
+        return True, None
+    err = outcome.get("error")
+    app.logger.warning(f"Failed to send email to {to}: {err}")
+    return False, str(err) if err is not None else "Unknown email error"
 
 
 def generate_password_reset_token(user_id: int, email: str) -> str:

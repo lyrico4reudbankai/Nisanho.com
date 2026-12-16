@@ -4,7 +4,7 @@
 {% block content %}
   <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-4">
     <div class="stat-card glow-cyan"><div class="stat-label">Total Orders</div><div class="stat-value">{{ stats.total }}</div></div>
-    <div class="stat-card"><div class="stat-label">Pending</div><div class="stat-value text-amber-300">{{ stats.pending }}</div></div>
+    <div class="stat-card"><div class="stat-label">Pending</div><div class="stat-value text-amber-300" id="stat-pending">{{ stats.pending }}</div></div>
     <div class="stat-card"><div class="stat-label">Approved</div><div class="stat-value text-emerald-300">{{ stats.approved }}</div></div>
     <div class="stat-card"><div class="stat-label">Rejected</div><div class="stat-value text-rose-300">{{ stats.rejected }}</div></div>
     <div class="stat-card"><div class="stat-label">Customers</div><div class="stat-value text-cyan-300">{{ stats.customers }}</div></div>
@@ -27,7 +27,7 @@
               <td class="tracking-mono text-cyan-300"><a href="{{ url_for('admin_order_details', order_id=o.id) }}" class="hover:underline">{{ o.tracking_number or '-' }}</a></td>
               <td>{{ o.full_name }}</td>
               <td>{{ o.service_required or '-' }}</td>
-              <td><span class="status-pill status-{{ o.status }}">{{ o.status }}</span></td>
+              <td><span class="status-pill status-{{ o.status }}" data-order-status-for="{{ o.id }}">{{ o.status }}</span></td>
               <td>{{ o.submission_date|datetimeformat }}</td>
             </tr>
             {% endfor %}

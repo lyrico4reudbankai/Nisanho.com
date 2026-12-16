@@ -23,7 +23,7 @@ def setup_test_admin():
     """Create a test admin user if not exists."""
     conn = get_db_connection()
     try:
-        cur = conn.cursor()
+        cur = _dict_cursor(conn)
         # Check if test admin exists
         cur.execute(_translate_query("SELECT id FROM dbo.admin_users WHERE email = ?"), (TEST_ADMIN_EMAIL,))
         existing = cur.fetchone()
@@ -83,6 +83,14 @@ def is_using_sqlite():
     """Check if using SQLite."""
     from app import _USING_SQLITE
     return _USING_SQLITE
+
+
+def _dict_cursor(conn):
+    """Cursor returning dict rows on every backend (psycopg vs PyMySQL)."""
+    if is_using_postgresql():
+        from psycopg.rows import dict_row
+        return conn.cursor(row_factory=dict_row)
+    return conn.cursor()
 
 
 def setup_test_client():
@@ -182,11 +190,11 @@ def get_customer_notification_id(email):
     """Get the notification ID for a customer by email."""
     conn = get_db_connection()
     try:
-        cur = conn.cursor()
+        cur = _dict_cursor(conn)
         cur.execute(
             _translate_query("""
                 SELECT id FROM customer_notifications
-                WHERE customer_id = (SELECT id FROM dbo.customers WHERE email = ?)
+                WHERE customer_id = (SELECT id FROM dbo.customers WHERE LOWER(email) = LOWER(?))
             """),
             (email,)
         )
@@ -199,11 +207,11 @@ def get_customer_notifications(email):
     """Get all notifications for a customer by email."""
     conn = get_db_connection()
     try:
-        cur = conn.cursor()
+        cur = _dict_cursor(conn)
         cur.execute(
             _translate_query("""
                 SELECT id, is_read FROM customer_notifications
-                WHERE customer_id = (SELECT id FROM dbo.customers WHERE email = ?)
+                WHERE customer_id = (SELECT id FROM dbo.customers WHERE LOWER(email) = LOWER(?))
             """),
             (email,)
         )
@@ -265,7 +273,7 @@ def test_admin_order_approval():
     # Verify notification content
     conn = get_db_connection()
     try:
-        cur = conn.cursor()
+        cur = _dict_cursor(conn)
         cur.execute(
             _translate_query("SELECT notification_content, notification_type FROM customer_notifications WHERE id = ?"),
             (notif_id,)
@@ -301,7 +309,7 @@ def test_admin_order_rejection():
     # Verify notification content
     conn = get_db_connection()
     try:
-        cur = conn.cursor()
+        cur = _dict_cursor(conn)
         cur.execute(
             _translate_query("SELECT notification_content, notification_type FROM customer_notifications WHERE id = ?"),
             (notif_id,)
@@ -355,7 +363,7 @@ def test_admin_chat_reply():
     
     conn = get_db_connection()
     try:
-        cur = conn.cursor()
+        cur = _dict_cursor(conn)
         cur.execute(
             _translate_query("SELECT notification_content, notification_type FROM customer_notifications WHERE id = ?"),
             (notif_id,)
@@ -398,7 +406,7 @@ def test_mark_one_read():
     # Verify marked read
     conn = get_db_connection()
     try:
-        cur = conn.cursor()
+        cur = _dict_cursor(conn)
         cur.execute(
             _translate_query("SELECT is_read FROM customer_notifications WHERE id = ?"),
             (notif_id,)
@@ -486,7 +494,7 @@ def test_customer_notification_isolation():
     # Verify customer A's notification still unread
     conn = get_db_connection()
     try:
-        cur = conn.cursor()
+        cur = _dict_cursor(conn)
         cur.execute(
             _translate_query("SELECT is_read FROM customer_notifications WHERE id = ?"),
             (notif_id_a,)
@@ -619,7 +627,7 @@ def test_reject_order_continues_on_email_failure():
     # Verify order status is rejected
     conn = get_db_connection()
     try:
-        cur = conn.cursor()
+        cur = _dict_cursor(conn)
         cur.execute(
             _translate_query("SELECT status FROM dbo.orders WHERE id = ?"),
             (order_id,)
@@ -630,6 +638,176 @@ def test_reject_order_continues_on_email_failure():
         conn.close()
     
     print("✓ Order rejection continues and creates notification even when email fails")
+
+def _latest_contact_message_id(email):
+    conn = get_db_connection()
+    try:
+        cur = _dict_cursor(conn)
+        cur.execute(
+            _translate_query("SELECT id FROM dbo.contact_messages WHERE LOWER(email) = LOWER(?) ORDER BY id DESC"),
+            (email,)
+        )
+        row = cur.fetchone()
+        return row['id'] if row else None
+    finally:
+        conn.close()
+
+
+def test_contact_message_view_and_reply():
+    print("\n=== Test: Contact Message View + Reply ===")
+    client = setup_test_client()
+    email = unique_email("visitor")
+    r = client.post('/api/contact', json={
+        'fullName': 'Visitor One', 'email': email,
+        'subject': 'Quote request', 'message': 'Please quote Davao to Cebu.',
+    })
+    assert r.status_code in (200, 201), f"contact submit: {r.status_code}"
+    mid = _latest_contact_message_id(email)
+    assert mid, "contact message not saved"
+
+    admin = setup_test_client()
+    login_admin(admin)
+    r = admin.get(f'/admin/messages/{mid}')
+    assert r.status_code == 200, f"View Message detail: {r.status_code}"
+    assert b'Please quote Davao to Cebu.' in r.data
+
+    with patch('app.mail.send') as mock_send:
+        mock_send.return_value = None
+        with admin.session_transaction() as sess:
+            tok = sess.get('csrf_token')
+        r = admin.post(f'/admin/messages/{mid}/reply', data={
+            'reply_content': 'Thanks, here is your quote follow-up.',
+            'csrf_token': tok,
+        }, follow_redirects=True)
+    assert r.status_code == 200
+    assert b'Thanks, here is your quote follow-up.' in r.data
+
+    conn = get_db_connection()
+    try:
+        cur = _dict_cursor(conn)
+        cur.execute(
+            _translate_query("SELECT email_sent, email_error FROM dbo.contact_message_replies WHERE contact_message_id = ? ORDER BY id DESC"),
+            (mid,)
+        )
+        row = cur.fetchone()
+        assert row, "reply row not saved"
+        assert row['email_sent'] in (1, True), row
+    finally:
+        conn.close()
+    print("✓ Contact View Message + Reply works and reply persisted")
+
+
+def test_contact_reply_email_failure_saves():
+    print("\n=== Test: Contact Reply Saved Despite Email Failure ===")
+    client = setup_test_client()
+    email = unique_email("visitor2")
+    r = client.post('/api/contact', json={
+        'fullName': 'Visitor Two', 'email': email,
+        'subject': 'Question', 'message': 'Do you ship to Cebu?',
+    })
+    assert r.status_code in (200, 201)
+    mid = _latest_contact_message_id(email)
+    assert mid
+
+    admin = setup_test_client()
+    login_admin(admin)
+    with patch('app.mail.send') as mock_send:
+        mock_send.side_effect = Exception("SMTP connection refused")
+        with admin.session_transaction() as sess:
+            tok = sess.get('csrf_token')
+        r = admin.post(f'/admin/messages/{mid}/reply', data={
+            'reply_content': 'Yes we ship. (email will fail in this test)',
+            'csrf_token': tok,
+        }, follow_redirects=True)
+    assert r.status_code == 200, f"reply POST: {r.status_code}"
+
+    conn = get_db_connection()
+    try:
+        cur = _dict_cursor(conn)
+        cur.execute(
+            _translate_query("SELECT email_sent, email_error FROM dbo.contact_message_replies WHERE contact_message_id = ? ORDER BY id DESC"),
+            (mid,)
+        )
+        row = cur.fetchone()
+        assert row, "reply must be saved even when email fails"
+        assert row['email_sent'] in (0, False), row
+        assert row['email_error'], "email_error must be recorded for retry"
+    finally:
+        conn.close()
+    print("✓ Contact reply persisted with email_error recorded (retryable)")
+
+
+def test_chat_via_socketio():
+    print("\n=== Test: Chat via Socket.IO ===")
+    from app import socketio
+    cust = setup_test_client()
+    email = unique_email("sockcust")
+    register_customer(cust, email)
+    login_customer(cust, email)
+    admin = setup_test_client()
+    login_admin(admin)
+
+    s_admin = socketio.test_client(app, flask_test_client=admin)
+    s_cust = socketio.test_client(app, flask_test_client=cust)
+    try:
+        s_cust.emit('chat_send', {'body': 'Socket hello'})
+        received = s_admin.get_received()
+        names = [e['name'] for e in received]
+        assert 'chat_message' in names, names
+        assert 'admin_notification' in names, names
+        payload = next(e['args'][0] for e in received if e['name'] == 'chat_message')
+        conv_id = payload['conversation_id']
+
+        with patch('app.mail.send') as mock_send:
+            mock_send.return_value = None
+            s_admin.emit('chat_send', {'conversation_id': conv_id, 'body': 'Socket reply'})
+        got = s_cust.get_received()
+        assert any(
+            e['name'] == 'chat_message' and e['args'][0]['message']['body'] == 'Socket reply'
+            for e in got
+        ), got
+    finally:
+        s_admin.disconnect()
+        s_cust.disconnect()
+    print("✓ Socket.IO chat send/reply broadcast works")
+
+
+def test_send_email_timeout_enforced():
+    print("\n=== Test: send_email Timeout Guard ===")
+    import os, time
+    from app import send_email
+    old_cfg = {k: app.config.get(k) for k in ('MAIL_SERVER', 'MAIL_PORT', 'MAIL_DEFAULT_SENDER', 'MAIL_USERNAME')}
+    old_env = os.environ.get('MAIL_TIMEOUT_SECONDS')
+    os.environ['MAIL_TIMEOUT_SECONDS'] = '2'
+    app.config['MAIL_SERVER'] = '10.255.255.1'
+    app.config['MAIL_PORT'] = 587
+    app.config['MAIL_DEFAULT_SENDER'] = 'test-admin@example.com'
+    app.config['MAIL_USERNAME'] = 'test-admin@example.com'
+    mail_ext = app.extensions.get('mail')
+    old_ext_sender = getattr(mail_ext, 'default_sender', None) if mail_ext else None
+    if mail_ext is not None:
+        mail_ext.default_sender = 'test-admin@example.com'
+    try:
+        with app.app_context():
+            t = time.time()
+            ok, err = send_email('victim@example.com', 'Hi', 'body')
+            elapsed = time.time() - t
+        assert ok is False
+        assert err and 'timeout' in err.lower(), err
+        assert elapsed < 10, elapsed
+    finally:
+        app.config['MAIL_SERVER'] = old_cfg['MAIL_SERVER']
+        app.config['MAIL_PORT'] = old_cfg['MAIL_PORT']
+        app.config['MAIL_DEFAULT_SENDER'] = old_cfg['MAIL_DEFAULT_SENDER']
+        app.config['MAIL_USERNAME'] = old_cfg['MAIL_USERNAME']
+        if mail_ext is not None:
+            mail_ext.default_sender = old_ext_sender
+        if old_env is None:
+            os.environ.pop('MAIL_TIMEOUT_SECONDS', None)
+        else:
+            os.environ['MAIL_TIMEOUT_SECONDS'] = old_env
+    print("✓ send_email fails fast on unreachable SMTP (no hang)")
+
 
 def run_all_tests():
     """Run all tests and report results."""
@@ -651,6 +829,10 @@ def run_all_tests():
         test_send_email_failure,
         test_approve_order_continues_on_email_failure,
         test_reject_order_continues_on_email_failure,
+        test_contact_message_view_and_reply,
+        test_contact_reply_email_failure_saves,
+        test_chat_via_socketio,
+        test_send_email_timeout_enforced,
     ]
     
     passed = 0

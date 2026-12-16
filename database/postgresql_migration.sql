@@ -136,5 +136,21 @@ CREATE INDEX IF NOT EXISTS IX_admin_notifications_created ON admin_notifications
 CREATE INDEX IF NOT EXISTS IX_customer_notifications_customer_unread ON customer_notifications(customer_id, is_read);
 CREATE INDEX IF NOT EXISTS IX_customer_notifications_created ON customer_notifications(created_at);
 
+-- Contact message replies (admin replies to public contact-form messages)
+CREATE TABLE IF NOT EXISTS contact_message_replies (
+    id SERIAL PRIMARY KEY,
+    contact_message_id INTEGER NOT NULL REFERENCES contact_messages(id),
+    admin_id INTEGER NOT NULL REFERENCES admin_users(id),
+    reply_content TEXT NOT NULL,
+    email_sent BOOLEAN NOT NULL DEFAULT FALSE,
+    email_error TEXT NULL,
+    email_sent_at TIMESTAMP NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS IX_contact_message_replies_contact ON contact_message_replies(contact_message_id);
+CREATE INDEX IF NOT EXISTS IX_contact_message_replies_admin ON contact_message_replies(admin_id);
+CREATE INDEX IF NOT EXISTS IX_contact_message_replies_created ON contact_message_replies(created_at);
+
 -- Verify all tables exist
 SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name;

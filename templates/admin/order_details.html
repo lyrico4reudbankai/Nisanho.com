@@ -4,7 +4,7 @@
 {% block content %}
   <div class="flex flex-wrap items-center justify-between gap-3">
     <a href="{{ url_for('admin_orders') }}" class="btn-outline-cyan px-3 py-2 rounded-lg text-sm"><i class="fa-solid fa-arrow-left mr-2"></i>Back to Orders</a>
-    <span class="status-pill status-{{ order.status }}">{{ order.status }}</span>
+    <span class="status-pill status-{{ order.status }}" data-order-status-for="{{ order.id }}">{{ order.status }}</span>
   </div>
 
   <div class="grid grid-cols-1 xl:grid-cols-3 gap-4">

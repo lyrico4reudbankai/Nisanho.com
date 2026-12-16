@@ -40,7 +40,7 @@
         <thead>
           <tr><th>ID</th><th>Tracking</th><th>Customer</th><th>Contact</th><th>Service & Route</th><th>Status</th><th>Submitted</th><th>Actions</th></tr>
         </thead>
-        <tbody>
+        <tbody id="orders-tbody">
           {% for o in orders %}
           <tr>
             <td>#{{ o.id }}</td>
@@ -52,7 +52,7 @@
             </td>
             <td class="text-sm"><div>{{ o.email }}</div><div class="text-slate-400">{{ o.phone or '-' }}</div></td>
             <td class="text-sm"><div>{{ o.service_required or '-' }}</div><div class="text-slate-400">{{ o.origin or '-' }} → {{ o.destination or '-' }}</div></td>
-            <td><span class="status-pill status-{{ o.status }}">{{ o.status }}</span></td>
+            <td><span class="status-pill status-{{ o.status }}" data-order-status-for="{{ o.id }}">{{ o.status }}</span></td>
             <td class="text-sm">{{ o.submission_date|datetimeformat }}</td>
             <td>
               <div class="flex flex-wrap gap-2">

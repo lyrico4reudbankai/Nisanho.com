@@ -70,7 +70,7 @@
               <td class="tracking-mono text-cyan-300">{{ o.tracking_number or '-' }}</td>
               <td>{{ o.service_required or '-' }}</td>
               <td class="text-sm">{{ o.origin or '-' }} → {{ o.destination or '-' }}</td>
-              <td><span class="status-pill status-{{ o.status }}">{{ o.status }}</span></td>
+              <td><span class="status-pill status-{{ o.status }}" data-order-status-for="{{ o.id }}">{{ o.status }}</span></td>
               <td class="text-sm">{{ o.submission_date|datetimeformat }}</td>
               <td><a href="{{ url_for('customer_order_details', order_id=o.id) }}" class="btn-outline-cyan px-3 py-1.5 rounded-md text-xs font-semibold">View</a></td>
             </tr>
