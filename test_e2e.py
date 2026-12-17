@@ -375,6 +375,110 @@ def test_admin_chat_reply():
     finally:
         conn.close()
 
+def test_concurrent_customer_messages_no_duplicates():
+    print("\n=== Test: Concurrent Customer Messages (no loss/duplication) ===")
+    client = setup_test_client()
+    email = unique_email("conc")
+    register_customer(client, email)
+    login_customer(client, email)
+    with client.session_transaction() as sess:
+        tok = sess.get('csrf_token')
+    resp = client.post('/api/chat/customer/messages', json={'body': 'seed', 'csrf_token': tok}, follow_redirects=True)
+    conv_id = resp.get_json()['conversation_id']
+
+    import threading
+    errors = []
+    def send(i):
+        try:
+            with client.session_transaction() as s:
+                t = s.get('csrf_token')
+            r = client.post('/api/chat/customer/messages', json={'body': f'conc-{i}', 'csrf_token': t})
+            assert r.status_code == 200, r.status_code
+            assert r.get_json().get('ok')
+        except Exception as e:
+            errors.append(e)
+    threads = [threading.Thread(target=send, args=(i,)) for i in range(12)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert not errors, errors
+
+    r = client.get('/api/chat/customer/messages')
+    msgs = r.get_json()['messages']
+    bodies = [m['body'] for m in msgs]
+    for i in range(12):
+        assert bodies.count(f'conc-{i}') == 1, f"missing/duplicate conc-{i}: {bodies.count(f'conc-{i}')}"
+    # chronological order
+    ids = [m['id'] for m in msgs]
+    assert ids == sorted(ids), "messages not chronological"
+    print(f"✓ 12 concurrent messages persisted exactly once, chronological")
+
+
+def test_incremental_message_sync():
+    print("\n=== Test: Incremental Message Sync (after=) ===")
+    client = setup_test_client()
+    email = unique_email("incr")
+    register_customer(client, email)
+    login_customer(client, email)
+    with client.session_transaction() as sess:
+        tok = sess.get('csrf_token')
+    resp = client.post('/api/chat/customer/messages', json={'body': 'm1', 'csrf_token': tok}, follow_redirects=True)
+    conv_id = resp.get_json()['conversation_id']
+    client.post('/api/chat/customer/messages', json={'body': 'm2', 'csrf_token': tok}, follow_redirects=True)
+    client.post('/api/chat/customer/messages', json={'body': 'm3', 'csrf_token': tok}, follow_redirects=True)
+
+    # admin incremental sync: after first message id -> only m2,m3
+    adm = setup_test_client()
+    login_admin(adm)
+    r = adm.get(f'/api/chat/admin/conversations/{conv_id}/messages?after=1&mark=0')
+    assert r.status_code == 200
+    data = r.get_json()
+    assert data.get('ok')
+    ids = [m['id'] for m in data['messages']]
+    assert ids == sorted(ids) and ids[-1] > 1, ids
+    # first message id from full history
+    full = adm.get(f'/api/chat/admin/conversations/{conv_id}/messages').get_json()['messages']
+    first_id = full[0]['id']
+    r2 = adm.get(f'/api/chat/admin/conversations/{conv_id}/messages?after={first_id}&mark=0')
+    assert [m['body'] for m in r2.get_json()['messages']] == ['m2', 'm3']
+    # after latest -> empty
+    r3 = adm.get(f'/api/chat/admin/conversations/{conv_id}/messages?after={full[-1]["id"]}&mark=0')
+    assert r3.get_json()['messages'] == []
+    print("✓ incremental sync returns only newer messages; full history intact")
+
+
+def test_connection_pool_recovery():
+    print("\n=== Test: Connection Pool Reuse & Recovery ===")
+    import app as appmod
+    appmod._reset_db_pool()
+    def q(conn):
+        cur = conn.cursor(); cur.execute("SELECT 1"); cur.fetchone(); cur.close()
+    c1 = appmod.get_db_connection()
+    q(c1)
+    appmod._release_db_connection(c1)
+    c2 = appmod.get_db_connection()
+    assert c2 is c1, "pool should reuse the released connection"
+    q(c2)
+    appmod._release_db_connection(c2)
+    q(c2)
+    appmod._release_db_connection(c2)
+    # nested call must not share the outer connection
+    outer = appmod.get_db_connection()
+    nested = appmod.get_db_connection()
+    assert nested is not outer, "nested helper must get its own connection"
+    appmod._release_db_connection(nested)
+    q(outer)
+    appmod._release_db_connection(outer)
+    # broken pooled connection is replaced
+    broken = appmod.get_db_connection()
+    appmod._release_db_connection(broken)
+    class FakeBroken:
+        closed = True
+    assert not appmod._db_conn_usable(FakeBroken())
+    # pool healthy again
+    c3 = appmod.get_db_connection(); q(c3); appmod._release_db_connection(c3)
+    print("✓ pool reuses, isolates nesting, detects broken connections")
+
+
 def test_admin_chat_reply_nonblocking_email():
     print("\n=== Test: Admin Chat Reply Not Blocked by SMTP ===")
     import os as _os, time as _time
@@ -837,14 +941,22 @@ def test_send_email_timeout_enforced():
     old_cfg = {k: app.config.get(k) for k in ('MAIL_SERVER', 'MAIL_PORT', 'MAIL_DEFAULT_SENDER', 'MAIL_USERNAME')}
     old_env = os.environ.get('MAIL_TIMEOUT_SECONDS')
     os.environ['MAIL_TIMEOUT_SECONDS'] = '2'
-    app.config['MAIL_SERVER'] = '10.255.255.1'
-    app.config['MAIL_PORT'] = 587
+    # Flask-Mail reads config at init; set the extension's connection settings
+    # directly so the timeout is exercised against an unreachable server.
+    mail_ext = app.extensions.get('mail')
+    old_server = getattr(mail_ext, 'server', None) if mail_ext else None
+    old_port = getattr(mail_ext, 'port', None) if mail_ext else None
+    old_use_tls = getattr(mail_ext, 'use_tls', None) if mail_ext else None
+    old_use_ssl = getattr(mail_ext, 'use_ssl', None) if mail_ext else None
+    old_sender = getattr(mail_ext, 'default_sender', None) if mail_ext else None
+    if mail_ext is not None:
+        mail_ext.server = '10.255.255.1'
+        mail_ext.port = 587
+        mail_ext.use_tls = True
+        mail_ext.use_ssl = False
+        mail_ext.default_sender = 'test-admin@example.com'
     app.config['MAIL_DEFAULT_SENDER'] = 'test-admin@example.com'
     app.config['MAIL_USERNAME'] = 'test-admin@example.com'
-    mail_ext = app.extensions.get('mail')
-    old_ext_sender = getattr(mail_ext, 'default_sender', None) if mail_ext else None
-    if mail_ext is not None:
-        mail_ext.default_sender = 'test-admin@example.com'
     try:
         with app.app_context():
             t = time.time()
@@ -854,12 +966,14 @@ def test_send_email_timeout_enforced():
         assert err and 'timeout' in err.lower(), err
         assert elapsed < 10, elapsed
     finally:
-        app.config['MAIL_SERVER'] = old_cfg['MAIL_SERVER']
-        app.config['MAIL_PORT'] = old_cfg['MAIL_PORT']
+        if mail_ext is not None:
+            mail_ext.server = old_server
+            mail_ext.port = old_port
+            mail_ext.use_tls = old_use_tls
+            mail_ext.use_ssl = old_use_ssl
+            mail_ext.default_sender = old_sender
         app.config['MAIL_DEFAULT_SENDER'] = old_cfg['MAIL_DEFAULT_SENDER']
         app.config['MAIL_USERNAME'] = old_cfg['MAIL_USERNAME']
-        if mail_ext is not None:
-            mail_ext.default_sender = old_ext_sender
         if old_env is None:
             os.environ.pop('MAIL_TIMEOUT_SECONDS', None)
         else:
@@ -1046,6 +1160,9 @@ def run_all_tests():
         test_login_page_refresh_keeps_valid_token,
         test_csrf_other_auth_forms,
         test_login_over_https,
+        test_concurrent_customer_messages_no_duplicates,
+        test_incremental_message_sync,
+        test_connection_pool_recovery,
     ]
     
     passed = 0

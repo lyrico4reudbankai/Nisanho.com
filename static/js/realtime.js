@@ -239,9 +239,11 @@ function initNisanhoRealtime() {
 
   socket.on('reconnect', () => {
     // Catch up on anything missed while disconnected (e.g. Render spin-down).
+    lastMsgId = 0;
     refreshUnread();
-    syncChatHistory();
+    syncChatHistory(false);
     if (isAdmin) { softRefreshOrdersSection(); softRefreshConversationList(); }
+    startSyncTimer();
   });
 
   socket.on('connect', () => {
@@ -251,6 +253,9 @@ function initNisanhoRealtime() {
     if (cbox && cbox.dataset.conversationId) socket.emit('join_chat', { conversation_id: Number(cbox.dataset.conversationId) });
     const aform = document.getElementById('admin-chat-form');
     if (aform && aform.dataset.conversationId) socket.emit('join_chat', { conversation_id: Number(aform.dataset.conversationId) });
+    lastMsgId = 0;
+    syncChatHistory(false);
+    startSyncTimer();
   });
 
   function prependOrderRow(data) {
@@ -324,23 +329,56 @@ function initNisanhoRealtime() {
     } catch (e) {}
   }
 
-  async function syncChatHistory() {
-    const box = document.getElementById('chat-messages');
-    if (!box) return;
+  let activeConvId = null;
+  let lastMsgId = 0;
+  let syncTimer = null;
+
+  function getActiveConversationId() {
+    const cbox = document.getElementById('chat-messages');
+    if (cbox && cbox.dataset.conversationId) return Number(cbox.dataset.conversationId);
     const aform = document.getElementById('admin-chat-form');
-    const convId = aform ? Number(aform.dataset.conversationId) : (box.dataset.conversationId ? Number(box.dataset.conversationId) : null);
+    if (aform && aform.dataset.conversationId) return Number(aform.dataset.conversationId);
+    return null;
+  }
+
+  function noteLastMessage(messages) {
+    if (!Array.isArray(messages) || !messages.length) return;
+    const maxId = Math.max(...messages.map((m) => Number(m.id)).filter((n) => n > 0));
+    if (maxId > lastMsgId) lastMsgId = maxId;
+  }
+
+  async function syncChatHistory(incremental) {
+    const convId = getActiveConversationId();
     if (!convId) return;
+    let url;
+    if (isAdmin) {
+      url = incremental
+        ? `/api/chat/admin/conversations/${convId}/messages?after=${lastMsgId}&mark=0`
+        : `/api/chat/admin/conversations/${convId}/messages`;
+    } else {
+      // customer history API has no incremental filter; use full sync
+      url = '/api/chat/customer/messages';
+    }
     try {
-      let url;
-      if (isAdmin) url = '/api/chat/admin/conversations/' + convId + '/messages';
-      else if (isCustomer) url = '/api/chat/customer/messages';
-      else return;
       const r = await fetch(url, { headers: { 'Accept': 'application/json' } });
       const d = await r.json();
       if (d && d.ok && Array.isArray(d.messages)) {
+        if (!incremental) lastMsgId = 0;
+        noteLastMessage(d.messages);
         d.messages.forEach((m) => appendChatMessage(m, isAdmin ? 'admin' : 'customer'));
       }
     } catch (e) {}
+  }
+
+  // Periodic safety-net sync: even with a live socket, every 20s check the
+  // active conversation for messages missed by another tab/device. Only the
+  // active conversation is fetched (cheap), and it is incremental.
+  function startSyncTimer() {
+    if (syncTimer) return;
+    syncTimer = setInterval(() => {
+      syncChatHistory(true);
+      refreshUnread();
+    }, 20000);
   }
 
   socket.on('order_created', (data) => {
@@ -469,19 +507,21 @@ function initNisanhoRealtime() {
   async function pollFallback() {
     pollTick += 1;
     if (socket && socket.connected) {
-      // Live socket is primary; badges are a safety net. Poll them less
-      // often while connected to cut unnecessary requests.
-      if (pollTick % 3 === 1) await refreshUnread();
+      // Live socket is primary for active delivery; periodic incremental
+      // sync + unread refresh is handled by startSyncTimer (every 20s).
       return;
     }
     // Socket.IO disconnected (e.g. Render Free spin-down): sync via REST.
+    lastMsgId = 0;
     await refreshUnread();
-    syncChatHistory();
+    syncChatHistory(false);
     if (isAdmin) { softRefreshOrdersSection(); softRefreshConversationList(); }
   }
 
   initCustomerNotificationDropdown();
   refreshUnread();
+  syncChatHistory(false);
+  startSyncTimer();
   setInterval(pollFallback, 15000);
 }
 

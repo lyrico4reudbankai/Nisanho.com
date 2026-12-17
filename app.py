@@ -20,6 +20,7 @@ from flask import (
     Flask,
     abort,
     flash,
+    g,
     jsonify,
     redirect,
     render_template,
@@ -212,13 +213,14 @@ def get_postgresql_connection():
 # --- Per-thread connection pool ------------------------------------------------------
 # Every helper used to open+close a fresh connection per query. Against Neon
 # (TLS handshake + network RTT to a remote region) that dominated request
-# latency. Connections are now pooled per thread (small pool: nested helpers
-# still get their own connection, sequential helpers reuse warm ones).
+# latency. Connections are pooled per thread (small pool: nested helpers get
+# their own connection so transactions can never corrupt each other).
 # Releasing a connection rolls back any open transaction (mirroring
 # close-without-commit) and returns it to the pool.
 _db_local = threading.local()
 _DB_IDLE_PING_SECONDS = 30
 _DB_POOL_MAX_IDLE = 4
+_DB_POOL_MAX_TOTAL = 8
 
 
 def _db_conn_usable(conn) -> bool:
@@ -237,24 +239,41 @@ def _db_conn_usable(conn) -> bool:
 
 
 def _db_pool_state():
-    idle = getattr(_db_local, "idle", None)
-    if idle is None:
-        idle = []
-        _db_local.idle = idle
-        _db_local.in_use = {}
-        _db_local.last_used = {}
-    return idle, _db_local.in_use, _db_local.last_used
+    state = getattr(_db_local, "pool", None)
+    if state is None:
+        state = {"idle": [], "in_use": {}, "last_used": {}, "stack": [], "total": 0}
+        _db_local.pool = state
+    return state
+
+
+def _close_conn(conn):
+    try:
+        conn.close()
+    except Exception:
+        pass
 
 
 def _get_pooled_connection(factory):
-    idle, in_use, last_used = _db_pool_state()
+    state = _db_pool_state()
+    idle, in_use, last_used, stack = state["idle"], state["in_use"], state["last_used"], state["stack"]
+
+    # Prune stack entries that are no longer checked out (defensive against
+    # any release path that could not remove them) so idle reuse is correct.
+    stack[:] = [c for c in stack if id(c) in in_use]
+
+    if stack:
+        # Nested helper call inside a transaction scope: use a dedicated
+        # connection so the outer transaction is never corrupted.
+        conn = factory()
+        stack.append(conn)
+        in_use[id(conn)] = conn
+        state["total"] += 1
+        return conn
+
     while idle:
         conn = idle.pop()
         if not _db_conn_usable(conn):
-            try:
-                conn.close()
-            except Exception:
-                pass
+            _close_conn(conn)
             continue
         if time.monotonic() - last_used.get(id(conn), 0) > _DB_IDLE_PING_SECONDS:
             try:
@@ -262,49 +281,70 @@ def _get_pooled_connection(factory):
                 cur.execute("SELECT 1")
                 cur.close()
             except Exception:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
+                _close_conn(conn)
                 continue
         in_use[id(conn)] = conn
         last_used[id(conn)] = time.monotonic()
+        stack.append(conn)
         return conn
+
+    if state["total"] >= _DB_POOL_MAX_TOTAL:
+        # All pooled connections checked out by this thread: open a new one.
+        conn = factory()
+        stack.append(conn)
+        in_use[id(conn)] = conn
+        state["total"] += 1
+        return conn
+
     conn = factory()
+    stack.append(conn)
     in_use[id(conn)] = conn
-    last_used[id(conn)] = time.monotonic()
+    state["total"] += 1
     return conn
 
 
 def _release_db_connection(conn):
     if conn is None:
         return
-    idle, in_use, last_used = _db_pool_state()
+    state = _db_pool_state()
+    idle, in_use, last_used, stack = state["idle"], state["in_use"], state["last_used"], state["stack"]
+
+    # Remove the connection from the stack wherever it is (top or inner)
+    # so the stack matches actual checkouts.
+    if conn in stack:
+        stack.remove(conn)
     if id(conn) not in in_use:
-        try:
-            conn.close()
-        except Exception:
-            pass
+        # Not checked out by this thread (double release / foreign conn):
+        # close to avoid leaking or corrupting the pool.
+        _close_conn(conn)
         return
+
     del in_use[id(conn)]
+    state["total"] = max(0, state["total"] - 1)
     try:
         conn.rollback()
     except Exception:
-        last_used.pop(id(conn), None)
-        try:
-            conn.close()
-        except Exception:
-            pass
+        _close_conn(conn)
         return
     last_used[id(conn)] = time.monotonic()
     if len(idle) < _DB_POOL_MAX_IDLE:
         idle.append(conn)
     else:
-        last_used.pop(id(conn), None)
-        try:
-            conn.close()
-        except Exception:
-            pass
+        _close_conn(conn)
+
+
+def _reset_db_pool():
+    """Close all pooled connections for the current thread (test/debug helper)."""
+    state = _db_pool_state()
+    for conn in state["idle"]:
+        _close_conn(conn)
+    for conn in state["in_use"].values():
+        _close_conn(conn)
+    state["idle"].clear()
+    state["in_use"].clear()
+    state["last_used"].clear()
+    state["stack"].clear()
+    state["total"] = 0
 
 
 def get_db_connection():
@@ -2656,6 +2696,29 @@ def admin_message_reply_retry(message_id, reply_id):
     return redirect(url_for("admin_message_detail", message_id=message_id))
 
 
+@app.before_request
+def _chat_request_start():
+    if request.path.startswith("/api/chat/") or request.path in {"/customer/chat", "/admin/chat"}:
+        g._chat_t0 = time.monotonic()
+        g._chat_checkouts = 0
+
+
+@app.after_request
+def _chat_request_timing(response):
+    start = getattr(g, "_chat_t0", None)
+    if start is None:
+        return response
+    elapsed_ms = round((time.monotonic() - start) * 1000)
+    if request.path.startswith("/api/chat/"):
+        # DB checkouts/physical connections are per-thread; report elapsed so
+        # Render logs show real production chat latency.
+        app.logger.info(
+            "CHAT TIMING %s %s status=%s total_ms=%s",
+            request.method, request.path, response.status_code, elapsed_ms,
+        )
+    return response
+
+
 @app.errorhandler(400)
 def bad_request(e):
     if request.path.startswith("/api/"):
@@ -2752,13 +2815,16 @@ def list_conversations_for_admin():
 
 
 def list_messages(conversation_id: int, limit: int = 200):
-    # Latest `limit` messages, oldest-first for display (index-friendly DESC scan).
+    # Latest `limit` messages, oldest-first for display. Ordered by id (the
+    # monotonic insertion sequence) rather than created_at: PostgreSQL NOW()
+    # is transaction-start time, so concurrent inserts can have created_at
+    # out of order relative to id, which would scramble the display.
     rows = fetch_all(
         f"""
         SELECT id, conversation_id, sender_role, sender_id, sender_name, body, is_read, read_at, created_at
         FROM chat_messages
         WHERE conversation_id=?
-        ORDER BY created_at DESC, id DESC
+        ORDER BY id DESC
         LIMIT {int(limit)}
         """,
         (conversation_id,),
@@ -2767,68 +2833,110 @@ def list_messages(conversation_id: int, limit: int = 200):
     return rows
 
 
+def list_messages_since(conversation_id: int, after_id: int, limit: int = 200):
+    # Incremental sync: messages newer than `after_id`, oldest-first (by id).
+    if after_id is None or after_id <= 0:
+        return list_messages(conversation_id, limit)
+    rows = fetch_all(
+        f"""
+        SELECT id, conversation_id, sender_role, sender_id, sender_name, body, is_read, read_at, created_at
+        FROM chat_messages
+        WHERE conversation_id=? AND id > ?
+        ORDER BY id ASC
+        LIMIT {int(limit)}
+        """,
+        (conversation_id, int(after_id)),
+    )
+    return rows
+
+
+def _is_deadlock_or_timeout(err) -> bool:
+    """True for DB deadlocks / lock timeouts that are safe to retry."""
+    args = getattr(err, "args", ())
+    code = str(args[0]) if args else ""
+    msg = str(err).lower()
+    if "deadlock" in msg or "deadlock" in code:
+        return True
+    if "lock wait timeout" in msg or "lock timeout" in msg or "1205" in code:
+        return True
+    if "could not serialize access" in msg or "40001" in code:
+        return True
+    if "expired" in msg or "closed" in msg or ("pool" in msg and "timeout" in msg):
+        return True
+    return False
+
+
 def save_chat_message(conversation_id: int, sender_role: str, sender_id, sender_name: str, body: str):
     body = clean_text(body, 4000)
     if not body:
         raise ValueError("Message cannot be empty.")
-    conn = get_db_connection()
-    msg = None
-    try:
-        cur = conn.cursor()
-        if is_using_postgresql():
-            cur.execute(
-                _translate_query(
-                    """
-                    INSERT INTO dbo.chat_messages (conversation_id, sender_role, sender_id, sender_name, body, is_read, created_at)
-                    VALUES (%s, %s, %s, %s, %s, FALSE, NOW())
-                    RETURNING id, conversation_id, sender_role, sender_id, sender_name, body, is_read, read_at, created_at
-                    """
-                ),
-                (conversation_id, sender_role, sender_id, sender_name, body),
-            )
-            row = cur.fetchone()
-            if row:
-                cols = [c[0] for c in cur.description]
-                msg = dict(zip(cols, row))
-        else:
-            cur.execute(
-                _translate_query(
-                    """
-                    INSERT INTO dbo.chat_messages (conversation_id, sender_role, sender_id, sender_name, body, is_read, created_at)
-                    VALUES (?, ?, ?, ?, ?, 0, GETDATE())
-                    """
-                ),
-                (conversation_id, sender_role, sender_id, sender_name, body),
-            )
-            msg_id = cur.lastrowid
-            cur.execute(
-                _translate_query(
-                    "SELECT id, conversation_id, sender_role, sender_id, sender_name, body, is_read, read_at, created_at FROM dbo.chat_messages WHERE id=?"
-                ),
-                (msg_id,),
-            )
-            row = cur.fetchone()
-            if row:
-                if isinstance(row, dict):
-                    msg = row
-                else:
+    # Retry on transient deadlocks/lock timeouts (concurrent writers can
+    # deadlock on the conversations row update). Never drops the message.
+    last_err = None
+    for attempt in range(4):
+        conn = get_db_connection()
+        msg = None
+        try:
+            cur = conn.cursor()
+            if is_using_postgresql():
+                cur.execute(
+                    _translate_query(
+                        """
+                        INSERT INTO dbo.chat_messages (conversation_id, sender_role, sender_id, sender_name, body, is_read, created_at)
+                        VALUES (%s, %s, %s, %s, %s, FALSE, NOW())
+                        RETURNING id, conversation_id, sender_role, sender_id, sender_name, body, is_read, read_at, created_at
+                        """
+                    ),
+                    (conversation_id, sender_role, sender_id, sender_name, body),
+                )
+                row = cur.fetchone()
+                if row:
                     cols = [c[0] for c in cur.description]
                     msg = dict(zip(cols, row))
-        cur.execute(
-            _translate_query(
-                "UPDATE dbo.conversations SET updated_at=GETDATE(), last_message_at=GETDATE() WHERE id=?"
-            ),
-            (conversation_id,),
-        )
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        _release_db_connection(conn)
-    if not msg:
-        msg = fetch_one("SELECT TOP 1 id, conversation_id, sender_role, sender_id, sender_name, body, is_read, read_at, created_at FROM dbo.chat_messages WHERE conversation_id=? ORDER BY id DESC", (conversation_id,))
-    return msg
+            else:
+                cur.execute(
+                    _translate_query(
+                        """
+                        INSERT INTO dbo.chat_messages (conversation_id, sender_role, sender_id, sender_name, body, is_read, created_at)
+                        VALUES (?, ?, ?, ?, ?, 0, GETDATE())
+                        """
+                    ),
+                    (conversation_id, sender_role, sender_id, sender_name, body),
+                )
+                msg_id = cur.lastrowid
+                cur.execute(
+                    _translate_query(
+                        "SELECT id, conversation_id, sender_role, sender_id, sender_name, body, is_read, read_at, created_at FROM dbo.chat_messages WHERE id=?"
+                    ),
+                    (msg_id,),
+                )
+                row = cur.fetchone()
+                if row:
+                    if isinstance(row, dict):
+                        msg = row
+                    else:
+                        cols = [c[0] for c in cur.description]
+                        msg = dict(zip(cols, row))
+            cur.execute(
+                _translate_query(
+                    "UPDATE dbo.conversations SET updated_at=GETDATE(), last_message_at=GETDATE() WHERE id=?"
+                ),
+                (conversation_id,),
+            )
+            conn.commit()
+            if msg:
+                return msg
+            last_err = RuntimeError("insert returned no row")
+        except Exception as e:
+            conn.rollback()
+            last_err = e
+            if _is_deadlock_or_timeout(e) and attempt < 3:
+                time.sleep(0.05 * (attempt + 1))
+                continue
+            raise
+        finally:
+            _release_db_connection(conn)
+    raise last_err
 
 
 def mark_messages_read(conversation_id: int, reader_role: str):
@@ -2914,6 +3022,22 @@ def admin_chat():
 @customer_required
 def api_customer_chat_messages():
     customer_id = session['customer_id']
+    # Retry the whole operation on transient deadlocks/lock timeouts so
+    # concurrent writers never surface a 500 and never lose a message.
+    last_err = None
+    for attempt in range(4):
+        try:
+            return _api_customer_chat_messages(customer_id)
+        except Exception as e:
+            last_err = e
+            if _is_deadlock_or_timeout(e) and attempt < 3:
+                time.sleep(0.05 * (attempt + 1))
+                continue
+            raise
+    raise last_err
+
+
+def _api_customer_chat_messages(customer_id: int):
     conv = get_or_create_conversation_for_customer(customer_id)
     if request.method == 'GET':
         mark_messages_read(conv['id'], 'customer')
@@ -2953,12 +3077,31 @@ def api_customer_chat_messages():
 @app.route('/api/chat/admin/conversations/<int:conversation_id>/messages', methods=['GET', 'POST'])
 @login_required
 def api_admin_chat_messages(conversation_id):
+    # Retry the whole operation on transient deadlocks/lock timeouts.
+    last_err = None
+    for attempt in range(4):
+        try:
+            return _api_admin_chat_messages(conversation_id)
+        except Exception as e:
+            last_err = e
+            if _is_deadlock_or_timeout(e) and attempt < 3:
+                time.sleep(0.05 * (attempt + 1))
+                continue
+            raise
+    raise last_err
+
+
+def _api_admin_chat_messages(conversation_id: int):
     conv = fetch_one('SELECT c.id, c.customer_id, cu.full_name, cu.email FROM dbo.conversations c JOIN dbo.customers cu ON cu.id=c.customer_id WHERE c.id=?', (conversation_id,))
     if not conv:
         return jsonify({'ok': False, 'error': 'Conversation not found.'}), 404
     if request.method == 'GET':
-        mark_messages_read(conversation_id, 'admin')
-        msgs = list_messages(conversation_id)
+        after = request.args.get('after', type=int)
+        if after is not None:
+            msgs = list_messages_since(conversation_id, after)
+        else:
+            mark_messages_read(conversation_id, 'admin')
+            msgs = list_messages(conversation_id)
         return jsonify({'ok': True, 'conversation': {'id': conv['id'], 'customer_id': conv['customer_id'], 'full_name': conv['full_name'], 'email': conv['email']}, 'messages': [serialize_message(m) for m in msgs]})
     data = request.get_json(silent=True) or {}
     body = (data.get('body') or '').strip()
