@@ -3559,6 +3559,8 @@ def on_join_chat(data=None):
             join_room(f'chat_{conv_id}')
             emit('joined_chat', {'conversation_id': conv_id})
     elif session.get('customer_id'):
+        if not _validate_session_auth("customers", session.get("customer_id"), session.get("auth_version")):
+            return False
         conv = fetch_one('SELECT id FROM dbo.conversations WHERE customer_id=?', (session['customer_id'],))
         if conv:
             join_room(f'chat_{conv["id"]}')
@@ -3568,6 +3570,14 @@ def on_join_chat(data=None):
 @socketio.on('chat_send')
 def on_chat_send(data):
     data = data or {}
+    if session.get('admin_id'):
+        if not _validate_session_auth("admin_users", session.get("admin_id"), session.get("auth_version")):
+            emit('chat_error', {'error': 'Session expired. Please reload and sign in again.'})
+            return
+    elif session.get('customer_id'):
+        if not _validate_session_auth("customers", session.get("customer_id"), session.get("auth_version")):
+            emit('chat_error', {'error': 'Session expired. Please reload and sign in again.'})
+            return
     body = (data.get('body') or '').strip()
     if not body:
         emit('chat_error', {'error': 'Message cannot be empty.'})
