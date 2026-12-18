@@ -40,9 +40,45 @@ load_dotenv()
 
 BASE_DIR = os.path.abspath(os.path.dirname(__file__))
 app = Flask(__name__, template_folder="templates", static_folder="static")
-app.secret_key = os.getenv("FLASK_SECRET_KEY") or secrets.token_hex(32)
-if not os.getenv("FLASK_SECRET_KEY"):
-    app.logger.warning("FLASK_SECRET_KEY is not set; sessions will not survive an application restart.")
+
+
+def _load_or_create_secret_key():
+    """Return a stable secret key.
+
+    A random per-process key silently invalidates every session on restart and,
+    behind multiple workers, breaks sessions entirely. Prefer FLASK_SECRET_KEY;
+    otherwise persist a generated key to a gitignored file so it survives
+    restarts. Refuse to start in production if a key cannot be persisted,
+    rather than falling back to an ephemeral random value.
+    """
+    env_key = os.getenv("FLASK_SECRET_KEY")
+    if env_key:
+        return env_key
+    secret_file = os.path.join(BASE_DIR, ".flask_secret_key")
+    try:
+        if os.path.exists(secret_file):
+            with open(secret_file, encoding="utf-8") as fh:
+                stored = fh.read().strip()
+            if stored:
+                return stored
+        generated = secrets.token_hex(32)
+        fd = os.open(secret_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(generated)
+        app.logger.warning("FLASK_SECRET_KEY not set; generated and persisted to %s", secret_file)
+        return generated
+    except OSError:
+        if os.getenv("FLASK_ENV", "").lower() in {"production", "prod"} or os.getenv("RENDER"):
+            raise RuntimeError(
+                "FLASK_SECRET_KEY is not set and a persistent key could not be written. "
+                "Set FLASK_SECRET_KEY in the environment instead of running with an ephemeral key."
+            )
+        fallback = secrets.token_hex(32)
+        app.logger.error("FLASK_SECRET_KEY not set; using an ephemeral key. Sessions will not survive restarts.")
+        return fallback
+
+
+app.secret_key = _load_or_create_secret_key()
 app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
@@ -444,6 +480,7 @@ def init_sqlite_db():
                 phone TEXT,
                 password_hash TEXT,
                 is_active INTEGER NOT NULL DEFAULT 1,
+                auth_version INTEGER NOT NULL DEFAULT 0,
                 created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
@@ -485,6 +522,7 @@ def init_sqlite_db():
                 password_hash TEXT NOT NULL,
                 full_name TEXT,
                 is_active INTEGER NOT NULL DEFAULT 1,
+                auth_version INTEGER NOT NULL DEFAULT 0,
                 created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
@@ -620,6 +658,7 @@ def init_admin_notifications_table():
                     phone TEXT,
                     password_hash TEXT,
                     is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                    auth_version INTEGER NOT NULL DEFAULT 0,
                     created_at TIMESTAMP NOT NULL DEFAULT NOW(),
                     updated_at TIMESTAMP NOT NULL DEFAULT NOW()
                 )
@@ -658,6 +697,7 @@ def init_admin_notifications_table():
                     password_hash TEXT NOT NULL,
                     full_name TEXT,
                     is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                    auth_version INTEGER NOT NULL DEFAULT 0,
                     created_at TIMESTAMP NOT NULL DEFAULT NOW(),
                     updated_at TIMESTAMP NOT NULL DEFAULT NOW()
                 )
@@ -1257,18 +1297,19 @@ def require_admin_users_table():
 
 def get_admin_user(email):
     require_admin_users_table()
+    version_col = ", auth_version" if _auth_version_column_exists("admin_users") else ""
     if is_using_sqlite():
         return fetch_one(
-            "SELECT id, email, password_hash, is_active FROM admin_users WHERE LOWER(email)=LOWER(?) LIMIT 1",
+            f"SELECT id, email, password_hash, is_active{version_col} FROM admin_users WHERE LOWER(email)=LOWER(?) LIMIT 1",
             (email,),
         )
     elif is_using_mariadb() or is_using_postgresql():
         return fetch_one(
-            "SELECT id, email, password_hash, is_active FROM admin_users WHERE LOWER(email)=LOWER(?) LIMIT 1",
+            f"SELECT id, email, password_hash, is_active{version_col} FROM admin_users WHERE LOWER(email)=LOWER(?) LIMIT 1",
             (email,),
         )
     return fetch_one(
-        "SELECT TOP 1 id, email, password_hash, is_active FROM dbo.admin_users WHERE LOWER(email)=LOWER(?)",
+        f"SELECT TOP 1 id, email, password_hash, is_active{version_col} FROM dbo.admin_users WHERE LOWER(email)=LOWER(?)",
         (email,),
     )
 
@@ -1331,10 +1372,112 @@ def create_admin_account(email):
         _release_db_connection(conn)
 
 
+_AUTH_VERSION_COLUMN_CACHE = {}
+
+
+def _auth_table(table):
+    """Return the qualified table name for the active backend."""
+    if is_using_sqlite() or is_using_mariadb() or is_using_mariadb_pymysql() or is_using_postgresql():
+        return table
+    return f"dbo.{table}"
+
+
+def _auth_version_column_exists(table):
+    """Cache whether the active backend's table has the auth_version column."""
+    if table in _AUTH_VERSION_COLUMN_CACHE:
+        return _AUTH_VERSION_COLUMN_CACHE[table]
+    exists = False
+    try:
+        if is_using_sqlite():
+            conn = get_db_connection()
+            try:
+                cur = conn.cursor()
+                cur.execute(f"PRAGMA table_info({table})")
+                exists = any(row[1] == "auth_version" for row in cur.fetchall())
+            finally:
+                _release_db_connection(conn)
+        elif is_using_mariadb() or is_using_mariadb_pymysql():
+            row = fetch_one(
+                "SELECT COUNT(*) AS c FROM information_schema.COLUMNS "
+                "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = 'auth_version'",
+                (table,),
+            )
+            exists = bool(row and row["c"])
+        elif is_using_postgresql():
+            row = fetch_one(
+                "SELECT COUNT(*) AS c FROM information_schema.COLUMNS "
+                "WHERE TABLE_SCHEMA = CURRENT_SCHEMA() AND TABLE_NAME = ? AND COLUMN_NAME = 'auth_version'",
+                (table,),
+            )
+            exists = bool(row and row["c"])
+        else:
+            row = fetch_one(
+                "SELECT COUNT(*) AS c FROM INFORMATION_SCHEMA.COLUMNS "
+                "WHERE TABLE_SCHEMA = 'dbo' AND TABLE_NAME = ? AND COLUMN_NAME = 'auth_version'",
+                (table,),
+            )
+            exists = bool(row and row["c"])
+    except Exception:
+        app.logger.exception("Could not determine whether %s has an auth_version column.", table)
+        exists = False
+    _AUTH_VERSION_COLUMN_CACHE[table] = exists
+    return exists
+
+
+def _validate_session_auth(table, user_id, auth_version):
+    """Reject sessions whose recorded auth_version no longer matches the account.
+
+    Logout and password changes increment auth_version, so a copied session
+    cookie stops working server-side even before it expires.
+    """
+    if not _auth_version_column_exists(table):
+        app.logger.warning(
+            "auth_version column missing on %s; session revocation disabled until the migration is applied.",
+            table,
+        )
+        return True
+    if auth_version is None:
+        return False
+    try:
+        row = fetch_one(
+            _translate_query(f"SELECT auth_version FROM {_auth_table(table)} WHERE id = ?"), (user_id,)
+        )
+    except Exception:
+        app.logger.exception("Auth version lookup failed for %s id=%s.", table, user_id)
+        return False
+    return row is not None and int(row.get("auth_version") or 0) == int(auth_version)
+
+
+def _bump_auth_version(table, user_id):
+    """Increment the account's auth_version, invalidating older session cookies."""
+    if not _auth_version_column_exists(table):
+        return
+    conn = None
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute(
+            _translate_query(f"UPDATE {_auth_table(table)} SET auth_version = auth_version + 1 WHERE id = ?"),
+            (user_id,),
+        )
+        conn.commit()
+    except Exception:
+        if conn:
+            conn.rollback()
+        app.logger.exception("Failed to increment auth_version for %s id=%s.", table, user_id)
+    finally:
+        if conn:
+            _release_db_connection(conn)
+
+
 def login_required(view):
     @wraps(view)
     def wrapped(*args, **kwargs):
         if not session.get("admin_id"):
+            return redirect(url_for("admin_login", next=request.path))
+        if not _validate_session_auth("admin_users", session.get("admin_id"), session.get("auth_version")):
+            session.clear()
+            flash("Your session has expired. Please sign in again.", "error")
             return redirect(url_for("admin_login", next=request.path))
         return view(*args, **kwargs)
 
@@ -1346,10 +1489,6 @@ def get_csrf_token():
     if not token:
         token = secrets.token_urlsafe(32)
         session["csrf_token"] = token
-    if not session.permanent:
-        # Persistent (8h, sliding) cookie so the token/session survives
-        # browser tab/app restarts instead of dying with the browser session.
-        session.permanent = True
     return token
 
 
@@ -1561,7 +1700,9 @@ def customer_login():
             return render_template("customer/login.html", next=request.args.get("next", "")), 400
 
         customer = fetch_one(
-            "SELECT id, email, password_hash, is_active FROM dbo.customers WHERE LOWER(email) = LOWER(?)",
+            "SELECT id, email, password_hash, is_active, auth_version FROM dbo.customers WHERE LOWER(email) = LOWER(?)"
+            if _auth_version_column_exists("customers")
+            else "SELECT id, email, password_hash, is_active FROM dbo.customers WHERE LOWER(email) = LOWER(?)",
             (email,),
         )
         valid = bool(customer and customer.get("is_active", 1) and customer.get("password_hash") and check_password_hash(customer["password_hash"], password))
@@ -1571,7 +1712,8 @@ def customer_login():
             session["customer_id"] = customer["id"]
             session["customer_email"] = customer["email"]
             session["customer_role"] = "customer"
-            session.permanent = True
+            session["auth_version"] = int(customer.get("auth_version") or 0)
+            session.permanent = request.form.get("remember") == "on"
             get_csrf_token()
             next_url = request.args.get("next") or request.form.get("next")
             target = urlsplit(next_url) if next_url else None
@@ -1591,7 +1733,9 @@ def customer_login():
 
 @app.route("/customer/logout", methods=["POST"])
 def customer_logout():
-    for k in ("customer_id", "customer_email", "customer_role"):
+    if session.get("customer_id"):
+        _bump_auth_version("customers", session.get("customer_id"))
+    for k in ("customer_id", "customer_email", "customer_role", "auth_version"):
         session.pop(k, None)
     if not session.get("admin_id"):
         session.clear()
@@ -1603,6 +1747,10 @@ def customer_required(view):
     @wraps(view)
     def wrapped(*args, **kwargs):
         if not session.get("customer_id"):
+            return redirect(url_for("customer_login", next=request.path))
+        if not _validate_session_auth("customers", session.get("customer_id"), session.get("auth_version")):
+            session.clear()
+            flash("Your session has expired. Please log in again.", "error")
             return redirect(url_for("customer_login", next=request.path))
         return view(*args, **kwargs)
 
@@ -1994,7 +2142,8 @@ def admin_login():
             session.clear()
             session["admin_id"] = user["id"]
             session["admin_email"] = user["email"]
-            session.permanent = True
+            session["auth_version"] = int(user.get("auth_version") or 0)
+            session.permanent = request.form.get("remember") == "on"
             get_csrf_token()
             next_url = request.args.get("next") or request.form.get("next")
             target = urlsplit(next_url) if next_url else None
@@ -2015,7 +2164,9 @@ def admin_login():
 @app.route("/admin/logout", methods=["POST"])
 @login_required
 def admin_logout():
-    for k in ("admin_id", "admin_email"):
+    if session.get("admin_id"):
+        _bump_auth_version("admin_users", session.get("admin_id"))
+    for k in ("admin_id", "admin_email", "auth_version"):
         session.pop(k, None)
     if not session.get("customer_id"):
         session.clear()
@@ -3386,9 +3537,13 @@ def create_customer_notification(customer_id: int, content: str, notif_type: str
 @socketio.on('connect')
 def on_connect():
     if session.get('admin_id'):
+        if not _validate_session_auth("admin_users", session.get("admin_id"), session.get("auth_version")):
+            return False
         join_room('admins')
         emit('connected', {'role': 'admin'})
     elif session.get('customer_id'):
+        if not _validate_session_auth("customers", session.get("customer_id"), session.get("auth_version")):
+            return False
         join_room(f"customer_{session['customer_id']}")
         emit('connected', {'role': 'customer'})
 

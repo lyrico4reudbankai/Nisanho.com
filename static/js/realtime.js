@@ -15,12 +15,47 @@ function initNisanhoRealtime() {
       timeout: 20000,
       reconnectionAttempts: Infinity,
       reconnectionDelay: 1000,
-      reconnectionDelayMax: 5000
+      reconnectionDelayMax: 5000,
+      reconnectionDelayGrowth: 2,
+      randomizationFactor: 0.5
     });
   } catch (e) {
     return;
   }
   window.__nisanhoSocket = socket;
+
+  function setConnectionStatus(state) {
+    let el = document.getElementById('realtime-connection-status');
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'realtime-connection-status';
+      el.setAttribute('role', 'status');
+      el.className = 'fixed bottom-4 left-1/2 -translate-x-1/2 z-[60] px-4 py-2 rounded-lg text-sm font-semibold shadow-2xl hidden';
+      document.body.appendChild(el);
+    }
+    if (state === 'connected') {
+      el.classList.add('hidden');
+      return;
+    }
+    el.classList.remove('hidden');
+    el.className = 'fixed bottom-4 left-1/2 -translate-x-1/2 z-[60] px-4 py-2 rounded-lg text-sm font-semibold shadow-2xl ' +
+      (state === 'reconnecting' ? 'bg-amber-600 text-white' : 'bg-red-600 text-white');
+    el.textContent = state === 'reconnecting'
+      ? 'Reconnecting to live updates…'
+      : 'Live updates unavailable. Showing latest saved data.';
+  }
+
+  async function softRefreshCustomerOrders() {
+    if (!isCustomer) return;
+    try {
+      const r = await fetch('/customer/dashboard', { headers: { 'Accept': 'text/html' }, credentials: 'same-origin' });
+      if (!r.ok) return;
+      const doc = new DOMParser().parseFromString(await r.text(), 'text/html');
+      const freshBody = doc.getElementById('customer-orders-tbody');
+      const body = document.getElementById('customer-orders-tbody');
+      if (freshBody && body && freshBody.innerHTML !== body.innerHTML) body.innerHTML = freshBody.innerHTML;
+    } catch (e) {}
+  }
 
   let adminNotifUnreadCount = 0;
   let customerNotifUnreadCount = 0;
@@ -237,16 +272,8 @@ function initNisanhoRealtime() {
     };
   }
 
-  socket.on('reconnect', () => {
-    // Catch up on anything missed while disconnected (e.g. Render spin-down).
-    lastMsgId = 0;
-    refreshUnread();
-    syncChatHistory(false);
-    if (isAdmin) { softRefreshOrdersSection(); softRefreshConversationList(); }
-    startSyncTimer();
-  });
-
   socket.on('connect', () => {
+    setConnectionStatus('connected');
     if (isAdmin) socket.emit('join_chat', {});
     // join specific chat room if on chat page
     const cbox = document.getElementById('chat-messages');
@@ -255,6 +282,24 @@ function initNisanhoRealtime() {
     if (aform && aform.dataset.conversationId) socket.emit('join_chat', { conversation_id: Number(aform.dataset.conversationId) });
     lastMsgId = 0;
     syncChatHistory(false);
+    startSyncTimer();
+  });
+
+  socket.on('disconnect', (reason) => {
+    // io client disconnect is intentional; otherwise the manager auto-reconnects.
+    setConnectionStatus(reason === 'io client disconnect' ? 'offline' : 'reconnecting');
+  });
+
+  socket.on('connect_error', () => setConnectionStatus('reconnecting'));
+
+  socket.on('reconnect', () => {
+    // Catch up on anything missed while disconnected (e.g. Render spin-down).
+    lastMsgId = 0;
+    setConnectionStatus('connected');
+    refreshUnread();
+    syncChatHistory(false);
+    if (isAdmin) { softRefreshOrdersSection(); softRefreshConversationList(); }
+    if (isCustomer) softRefreshCustomerOrders();
     startSyncTimer();
   });
 
@@ -382,6 +427,10 @@ function initNisanhoRealtime() {
   }
 
   socket.on('order_created', (data) => {
+    if (isCustomer) {
+      softRefreshCustomerOrders();
+      return;
+    }
     if (!isAdmin) return;
     toast('New order #' + (data && data.id) + ' from ' + (data && data.full_name) + ' (' + (data && data.tracking_number) + ')', 'info');
     const badge = document.getElementById('orders-live-indicator');
@@ -402,6 +451,8 @@ function initNisanhoRealtime() {
       pill.className = 'status-pill status-' + data.status;
     } else if (isAdmin) {
       softRefreshOrdersSection();
+    } else if (isCustomer) {
+      softRefreshCustomerOrders();
     }
   });
 
@@ -517,6 +568,25 @@ function initNisanhoRealtime() {
     syncChatHistory(false);
     if (isAdmin) { softRefreshOrdersSection(); softRefreshConversationList(); }
   }
+
+  let lastWakeSync = 0;
+  function handleWake() {
+    const now = Date.now();
+    if (now - lastWakeSync < 30000 && socket.connected) return;
+    lastWakeSync = now;
+    // Resuming from sleep/spin-down: force a full resync so the UI catches up.
+    if (!socket.connected) socket.connect();
+    lastMsgId = 0;
+    syncChatHistory(false);
+    refreshUnread();
+    if (isAdmin) { softRefreshOrdersSection(); softRefreshConversationList(); }
+    if (isCustomer) softRefreshCustomerOrders();
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') handleWake();
+  });
+  window.addEventListener('online', handleWake);
+  window.addEventListener('focus', handleWake);
 
   initCustomerNotificationDropdown();
   refreshUnread();

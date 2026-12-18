@@ -1130,6 +1130,83 @@ def test_login_over_https():
     print("✓ Login flow works over HTTPS base URL")
 
 
+def _db_value(sql, params):
+    """Run a query and return the first column of the first row (any backend)."""
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute(_translate_query(sql), params)
+        row = cur.fetchone()
+        conn.commit()
+        return row[0] if row else None
+    finally:
+        conn.close()
+
+
+def test_remember_me_controls_session_lifetime():
+    client = setup_test_client()
+    email = unique_email('remember')
+    register_customer(client, email)
+    login_customer(client, email)
+    with client.session_transaction() as sess:
+        assert sess.permanent is False, "session should be browser-scoped without Remember me"
+    other = setup_test_client()
+    other.get('/login')
+    with other.session_transaction() as sess:
+        tok = sess.get('csrf_token')
+    resp = other.post(
+        '/login',
+        data={'email': email, 'password': 'TestPass123!', 'remember': 'on', 'csrf_token': tok},
+        follow_redirects=True,
+    )
+    assert resp.status_code == 200, resp.status_code
+    with other.session_transaction() as sess:
+        assert sess.permanent is True, "remember me should persist the session"
+
+
+def test_logout_invalidates_session_cookie_server_side():
+    client = setup_test_client()
+    email = unique_email('logout')
+    register_customer(client, email)
+    login_customer(client, email)
+    old_cookie = client.get_cookie('session')
+    assert old_cookie is not None, "expected a session cookie after login"
+    resp = client.post('/customer/logout', data={'csrf_token': get_csrf_token(client)}, follow_redirects=False)
+    assert resp.status_code == 302, resp.status_code
+    other = setup_test_client()
+    other.set_cookie('session', old_cookie.value)
+    resp = other.get('/customer')
+    assert resp.status_code == 302
+    assert '/login' in resp.headers.get('Location', ''), resp.headers.get('Location')
+
+
+def test_admin_logout_invalidates_session_cookie_server_side():
+    client = setup_test_client()
+    login_admin(client)
+    old_cookie = client.get_cookie('session')
+    assert old_cookie is not None, "expected a session cookie after admin login"
+    resp = client.post('/admin/logout', data={'csrf_token': get_csrf_token(client)}, follow_redirects=False)
+    assert resp.status_code == 302, resp.status_code
+    other = setup_test_client()
+    other.set_cookie('session', old_cookie.value)
+    resp = other.get('/admin')
+    assert resp.status_code == 302
+    assert '/admin/login' in resp.headers.get('Location', ''), resp.headers.get('Location')
+
+
+def test_session_rejected_after_auth_version_bump():
+    client = setup_test_client()
+    email = unique_email('revoke')
+    register_customer(client, email)
+    login_customer(client, email)
+    with client.session_transaction() as sess:
+        customer_id = sess['customer_id']
+    _db_value("UPDATE dbo.customers SET auth_version = auth_version + 1 WHERE id = ?", (customer_id,))
+    resp = client.get('/customer')
+    assert resp.status_code == 302
+    assert '/login' in resp.headers.get('Location', ''), resp.headers.get('Location')
+
+
 def run_all_tests():
     """Run all tests and report results."""
     # Setup test admin user
@@ -1163,6 +1240,10 @@ def run_all_tests():
         test_concurrent_customer_messages_no_duplicates,
         test_incremental_message_sync,
         test_connection_pool_recovery,
+        test_remember_me_controls_session_lifetime,
+        test_logout_invalidates_session_cookie_server_side,
+        test_admin_logout_invalidates_session_cookie_server_side,
+        test_session_rejected_after_auth_version_bump,
     ]
     
     passed = 0

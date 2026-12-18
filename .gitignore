@@ -1,4 +1,5 @@
 .env
+.flask_secret_key
 .venv/
 venv/
 __pycache__/

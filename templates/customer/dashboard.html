@@ -63,7 +63,7 @@
         {% if orders %}
         <table class="admin-table min-w-[900px]">
           <thead><tr><th>ID</th><th>Tracking</th><th>Service</th><th>Route</th><th>Status</th><th>Submitted</th><th>Action</th></tr></thead>
-          <tbody>
+          <tbody id="customer-orders-tbody">
             {% for o in orders %}
             <tr>
               <td>#{{ o.id }}</td>
