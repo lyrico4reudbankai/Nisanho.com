@@ -1496,34 +1496,34 @@ def _auth_version_column_exists(table):
 
 
 def _validate_session_auth(table, user_id, auth_version):
-    """Reject sessions whose recorded auth_version no longer matches the account.
+    """Validate session auth_version against the database.
 
-    Logout and password changes increment auth_version, so a copied session
-    cookie stops working server-side even before it expires.
+    Returns a tuple (authenticated, available):
+      - (True, True)   VALID:  DB confirms auth_version matches.
+      - (False, True)  INVALID: DB confirms session is revoked or invalid.
+      - (False, False) UNAVAILABLE: DB cannot be reached; session preserved.
+
+    Never clears the session on transient DB failures. Returns UNAVAILABLE so
+    callers can return HTTP 503 (preserving the session cookie) or refuse
+    Socket.IO room membership without invalidating the browser session.
     """
     if not _auth_version_column_exists(table):
         app.logger.warning(
             "auth_version column missing on %s; session revocation disabled until the migration is applied.",
             table,
         )
-        return True
+        return True, True
     if auth_version is None:
-        return False
+        return False, True
     try:
         row = fetch_one(
             _translate_query(f"SELECT auth_version FROM {_auth_table(table)} WHERE id = ?"), (user_id,)
         )
     except Exception:
-        # Transient DB failure during auth validation must NOT clear the
-        # session or reject the request. Fail-open for availability: log the
-        # error and let the request proceed. Auth version will be validated on
-        # the next successful DB query. Returning False here would cause
-        # login_required to session.clear() and Socket.IO on_connect to emit
-        # auth_failed, logging the user out and breaking real-time notifications
-        # during a transient DB blip.
-        app.logger.exception("Auth version lookup failed for %s id=%s; failing open.", table, user_id)
-        return True
-    return row is not None and int(row.get("auth_version") or 0) == int(auth_version)
+        app.logger.exception("Auth version lookup failed for %s id=%s; DB unavailable.", table, user_id)
+        return False, False
+    authenticated = row is not None and int(row.get("auth_version") or 0) == int(auth_version)
+    return authenticated, True
 
 
 def _bump_auth_version(table, user_id):
@@ -1553,7 +1553,13 @@ def login_required(view):
     def wrapped(*args, **kwargs):
         if not session.get("admin_id"):
             return redirect(url_for("admin_login", next=request.path))
-        if not _validate_session_auth("admin_users", session.get("admin_id"), session.get("auth_version")):
+        authenticated, available = _validate_session_auth("admin_users", session.get("admin_id"), session.get("auth_version"))
+        if not available:
+            # DB unreachable: preserve session, return 503, retry on next request.
+            if request.path.startswith("/api/"):
+                return jsonify({"ok": False, "error": "Authentication service temporarily unavailable."}), 503
+            return "Authentication service temporarily unavailable. Please try again.", 503
+        if not authenticated:
             session.clear()
             flash("Your session has expired. Please sign in again.", "error")
             return redirect(url_for("admin_login", next=request.path))
@@ -1828,7 +1834,12 @@ def customer_required(view):
     def wrapped(*args, **kwargs):
         if not session.get("customer_id"):
             return redirect(url_for("customer_login", next=request.path))
-        if not _validate_session_auth("customers", session.get("customer_id"), session.get("auth_version")):
+        authenticated, available = _validate_session_auth("customers", session.get("customer_id"), session.get("auth_version"))
+        if not available:
+            if request.path.startswith("/api/"):
+                return jsonify({"ok": False, "error": "Authentication service temporarily unavailable."}), 503
+            return "Authentication service temporarily unavailable. Please try again.", 503
+        if not authenticated:
             session.clear()
             flash("Your session has expired. Please log in again.", "error")
             return redirect(url_for("customer_login", next=request.path))
@@ -3817,13 +3828,21 @@ def on_connect():
     auth_version = session.get('auth_version')
 
     if admin_id:
-        if not _validate_session_auth("admin_users", admin_id, auth_version):
+        authenticated, available = _validate_session_auth("admin_users", admin_id, auth_version)
+        if not available:
+            emit('auth_failed', {'error': 'Authentication service temporarily unavailable. Please reconnect.'})
+            return False
+        if not authenticated:
             emit('auth_failed', {'error': 'Session expired. Please reload and sign in again.'})
             return False
         join_room('admins')
         emit('auth_ok', {'role': 'admin'})
     elif customer_id:
-        if not _validate_session_auth("customers", customer_id, auth_version):
+        authenticated, available = _validate_session_auth("customers", customer_id, auth_version)
+        if not available:
+            emit('auth_failed', {'error': 'Authentication service temporarily unavailable. Please reconnect.'})
+            return False
+        if not authenticated:
             emit('auth_failed', {'error': 'Session expired. Please reload and sign in again.'})
             return False
         join_room(f"customer_{customer_id}")
@@ -3839,7 +3858,11 @@ def on_join_chat(data=None):
     data = data or {}
     conv_id = data.get('conversation_id')
     if session.get('admin_id') and conv_id:
-        if not _validate_session_auth("admin_users", session.get("admin_id"), session.get("auth_version")):
+        authenticated, available = _validate_session_auth("admin_users", session.get("admin_id"), session.get("auth_version"))
+        if not available:
+            emit('chat_error', {'error': 'Authentication service temporarily unavailable. Please reconnect.'})
+            return False
+        if not authenticated:
             emit('chat_error', {'error': 'Session expired. Please reload and sign in again.'})
             return False
         conv = fetch_one('SELECT id FROM dbo.conversations WHERE id=?', (conv_id,))
@@ -3847,7 +3870,11 @@ def on_join_chat(data=None):
             join_room(f'chat_{conv_id}')
             emit('joined_chat', {'conversation_id': conv_id})
     elif session.get('customer_id'):
-        if not _validate_session_auth("customers", session.get("customer_id"), session.get("auth_version")):
+        authenticated, available = _validate_session_auth("customers", session.get("customer_id"), session.get("auth_version"))
+        if not available:
+            emit('chat_error', {'error': 'Authentication service temporarily unavailable. Please reconnect.'})
+            return False
+        if not authenticated:
             emit('chat_error', {'error': 'Session expired. Please reload and sign in again.'})
             return False
         conv = fetch_one('SELECT id FROM dbo.conversations WHERE customer_id=?', (session['customer_id'],))
@@ -3860,11 +3887,19 @@ def on_join_chat(data=None):
 def on_chat_send(data):
     data = data or {}
     if session.get('admin_id'):
-        if not _validate_session_auth("admin_users", session.get("admin_id"), session.get("auth_version")):
+        authenticated, available = _validate_session_auth("admin_users", session.get("admin_id"), session.get("auth_version"))
+        if not available:
+            emit('chat_error', {'error': 'Authentication service temporarily unavailable. Please retry.'})
+            return
+        if not authenticated:
             emit('chat_error', {'error': 'Session expired. Please reload and sign in again.'})
             return
     elif session.get('customer_id'):
-        if not _validate_session_auth("customers", session.get("customer_id"), session.get("auth_version")):
+        authenticated, available = _validate_session_auth("customers", session.get("customer_id"), session.get("auth_version"))
+        if not available:
+            emit('chat_error', {'error': 'Authentication service temporarily unavailable. Please retry.'})
+            return
+        if not authenticated:
             emit('chat_error', {'error': 'Session expired. Please reload and sign in again.'})
             return
     body = (data.get('body') or '').strip()

@@ -299,10 +299,11 @@ def test_socketio_admin_auth_ok():
 
 
 # ===========================================================================
-# Test 7: Socket.IO does NOT emit auth_failed on DB failure (core fix)
+# Test 7: Socket.IO does NOT emit auth_ok or join admins room on DB failure
+# (DB unavailable: connection rejected, client auto-reconnects after recovery)
 # ===========================================================================
-def test_socketio_no_auth_failed_on_db_error():
-    print("\n=== Test: Socket.IO does not emit auth_failed on DB error ===")
+def test_socketio_no_auth_ok_on_db_error():
+    print("\n=== Test: Socket.IO connection rejected on DB error ===")
 
     admin_client = te.setup_test_client()
     te.login_admin(admin_client, te.TEST_ADMIN_EMAIL, te.TEST_ADMIN_PASSWORD)
@@ -315,15 +316,96 @@ def test_socketio_no_auth_failed_on_db_error():
     with patch('app.fetch_one', side_effect=failing_fetch_one):
         s_admin = socketio.test_client(app, flask_test_client=admin_client)
         try:
-            check("Socket.IO connected on DB error", s_admin.is_connected())
-            received = s_admin.get_received()
+            # Connection rejected because on_connect returns False on DB error
+            check("Socket.IO NOT connected on DB error", not s_admin.is_connected())
+            if s_admin.is_connected():
+                received = s_admin.get_received()
+                names = [e['name'] for e in received]
+                check("No auth_ok on DB error", 'auth_ok' not in names,
+                      f"received={names}")
+        finally:
+            try:
+                s_admin.disconnect()
+            except Exception:
+                pass
+
+
+# ===========================================================================
+# Test 7b: Socket.IO joins admin room after successful revalidation (DB recovers)
+# ===========================================================================
+def test_socketio_joins_room_after_db_recovery():
+    print("\n=== Test: Socket.IO joins admin room after DB recovery ===")
+
+    from app import fetch_one as real_fetch_one
+
+    call_count = [0]
+
+    def failing_then_ok_fetch_one(query, params=None):
+        call_count[0] += 1
+        if call_count[0] <= 1:
+            raise Exception("Simulated DB connection error")
+        # Second call succeeds
+        return real_fetch_one(query, params)
+
+    admin_client = te.setup_test_client()
+    te.login_admin(admin_client, te.TEST_ADMIN_EMAIL, te.TEST_ADMIN_PASSWORD)
+
+    with patch('app.fetch_one', side_effect=failing_then_ok_fetch_one):
+        # First connection attempt: DB error, connection rejected
+        s_admin_1 = socketio.test_client(app, flask_test_client=admin_client)
+        try:
+            check("First Socket.IO connection rejected on DB error", not s_admin_1.is_connected())
+        finally:
+            try:
+                s_admin_1.disconnect()
+            except Exception:
+                pass
+
+        # Second connection attempt: DB recovered, connection succeeds with auth_ok
+        s_admin_2 = socketio.test_client(app, flask_test_client=admin_client)
+        try:
+            check("Second Socket.IO connection succeeds after DB recovery", s_admin_2.is_connected())
+            received = s_admin_2.get_received()
             names = [e['name'] for e in received]
-            check("No auth_failed on DB error", 'auth_failed' not in names,
-                  f"received={names}")
-            check("auth_ok received on DB error", 'auth_ok' in names,
+            check("auth_ok received after DB recovery", 'auth_ok' in names,
                   f"received={names}")
         finally:
-            s_admin.disconnect()
+            s_admin_2.disconnect()
+
+
+# ===========================================================================
+# Test 7c: HTTP session cookie preserved after DB failure
+# ===========================================================================
+def test_http_session_preserved_on_db_failure():
+    print("\n=== Test: HTTP session cookie preserved after DB failure ===")
+
+    admin_client = te.setup_test_client()
+    te.login_admin(admin_client, te.TEST_ADMIN_EMAIL, te.TEST_ADMIN_PASSWORD)
+
+    with admin_client.session_transaction() as sess:
+        admin_id = sess.get('admin_id')
+        auth_version = sess.get('auth_version')
+    check("Admin has session data before DB failure", admin_id is not None and auth_version is not None)
+
+    from app import fetch_one as real_fetch_one
+
+    def failing_fetch_one(query, params=None):
+        raise Exception("Simulated DB connection error")
+
+    with patch('app.fetch_one', side_effect=failing_fetch_one):
+        # HTTP request gets 503 but session is NOT cleared
+        resp = admin_client.get('/admin/chat', follow_redirects=False)
+        check("/admin/chat returns 503 on DB failure", resp.status_code == 503,
+              f"status={resp.status_code}")
+        # Session cookie is preserved
+        with admin_client.session_transaction() as sess:
+            check("admin_id still in session after 503", sess.get('admin_id') == admin_id)
+            check("auth_version still in session after 503", sess.get('auth_version') == auth_version)
+
+    # After DB recovers, admin is still authenticated (no redirect to login)
+    resp = admin_client.get('/admin/chat', follow_redirects=False)
+    check("/admin/chat returns 200 after DB recovery", resp.status_code == 200,
+          f"status={resp.status_code}, location={resp.headers.get('Location')}")
 
 
 # ===========================================================================
@@ -451,7 +533,9 @@ def run_all_tests():
     test_auth_version_mismatch_still_rejected()
     test_notification_pipeline_customer_message()
     test_socketio_admin_auth_ok()
-    test_socketio_no_auth_failed_on_db_error()
+    test_socketio_no_auth_ok_on_db_error()
+    test_socketio_joins_room_after_db_recovery()
+    test_http_session_preserved_on_db_failure()
     test_unauthenticated_cannot_access_admin_messages()
     test_admin_reply_creates_customer_notification()
     test_socketio_customer_message_admin_notification()
