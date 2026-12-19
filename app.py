@@ -3676,6 +3676,7 @@ def api_customer_notifications_read_all():
 
 
 @app.route('/api/reliability/js-error', methods=['POST'])
+@limiter.limit("30 per minute")
 def api_reliability_js_error():
     """Receive JavaScript error beacons from the frontend.
 
