@@ -670,6 +670,27 @@ def init_sqlite_db():
         cur.execute("""
             CREATE INDEX IF NOT EXISTS IX_admin_notifications_created ON admin_notifications(created_at)
         """)
+        # Customer notifications table: persists notifications (order status
+        # changes, new admin replies) so they survive logout/login and page
+        # refreshes, not just live Socket.IO events.
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS customer_notifications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                customer_id INTEGER NOT NULL,
+                notification_type TEXT NOT NULL DEFAULT 'new_message',
+                notification_content TEXT NOT NULL,
+                is_read INTEGER NOT NULL DEFAULT 0,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                read_at DATETIME,
+                FOREIGN KEY (customer_id) REFERENCES customers(id)
+            )
+        """)
+        cur.execute("""
+            CREATE INDEX IF NOT EXISTS IX_customer_notifications_customer_unread ON customer_notifications(customer_id, is_read)
+        """)
+        cur.execute("""
+            CREATE INDEX IF NOT EXISTS IX_customer_notifications_created ON customer_notifications(created_at)
+        """)
         conn.commit()
     finally:
         _release_db_connection(conn)
@@ -1596,7 +1617,7 @@ def inject_globals():
 @app.before_request
 def csrf_protect():
     if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
-        if request.path in {"/api/orders", "/api/contact", "/api/reliability/js-error"}:
+        if request.path in {"/api/contact", "/api/reliability/js-error"}:
             return
         token = session.get("csrf_token")
         sent = request.headers.get("X-CSRFToken") or request.form.get("csrf_token")
@@ -1634,19 +1655,20 @@ def clean_text(value, max_len=200):
     return text[:max_len] if len(text) > max_len else text
 
 
-def _insert_order(cur, tracking_number, payload):
+def _insert_order(cur, tracking_number, payload, customer_id=None):
     """Insert order and return new ID (works with SQL Server, SQLite, MariaDB, and PostgreSQL)."""
     if is_using_sqlite():
         cur.execute(
             """
             INSERT INTO orders
-                (tracking_number, full_name, company_name, email, phone,
+                (tracking_number, customer_id, full_name, company_name, email, phone,
                  service_required, shipping_method, origin, destination,
                  cargo_type, weight, message, status, submission_date, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
             """,
             (
                 tracking_number,
+                customer_id,
                 payload["full_name"],
                 payload["company_name"],
                 payload["email"],
@@ -1665,13 +1687,14 @@ def _insert_order(cur, tracking_number, payload):
         cur.execute(
             """
             INSERT INTO orders
-                (tracking_number, full_name, company_name, email, phone,
+                (tracking_number, customer_id, full_name, company_name, email, phone,
                  service_required, shipping_method, origin, destination,
                  cargo_type, weight, message, status, submission_date, created_at, updated_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending', NOW(), NOW(), NOW())
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending', NOW(), NOW(), NOW())
             """,
             (
                 tracking_number,
+                customer_id,
                 payload["full_name"],
                 payload["company_name"],
                 payload["email"],
@@ -1690,14 +1713,15 @@ def _insert_order(cur, tracking_number, payload):
         cur.execute(
             """
             INSERT INTO orders
-                (tracking_number, full_name, company_name, email, phone,
+                (tracking_number, customer_id, full_name, company_name, email, phone,
                  service_required, shipping_method, origin, destination,
                  cargo_type, weight, message, status, submission_date, created_at, updated_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending', NOW(), NOW(), NOW())
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending', NOW(), NOW(), NOW())
             RETURNING id
             """,
             (
                 tracking_number,
+                customer_id,
                 payload["full_name"],
                 payload["company_name"],
                 payload["email"],
@@ -1716,14 +1740,15 @@ def _insert_order(cur, tracking_number, payload):
         cur.execute(
             """
             INSERT INTO dbo.orders
-                (tracking_number, full_name, company_name, email, phone,
+                (tracking_number, customer_id, full_name, company_name, email, phone,
                  service_required, shipping_method, origin, destination,
                  cargo_type, weight, message, status, submission_date, created_at, updated_at)
             OUTPUT INSERTED.id
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', GETDATE(), GETDATE(), GETDATE())
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', GETDATE(), GETDATE(), GETDATE())
             """,
             (
                 tracking_number,
+                customer_id,
                 payload["full_name"],
                 payload["company_name"],
                 payload["email"],
@@ -1869,10 +1894,11 @@ def customer_dashboard():
         SELECT id, tracking_number, service_required, origin, destination, status,
                submission_date, approved_at, approved_by, rejected_at, rejected_by, rejection_reason
         FROM dbo.orders
-        WHERE LOWER(email) = LOWER(?)
+        WHERE customer_id = ?
+           OR (customer_id IS NULL AND LOWER(email) = LOWER(?))
         ORDER BY submission_date DESC, id DESC
         """,
-        (customer["email"],),
+        (customer_id, customer["email"]),
     )
     stats = {
         "total": len(orders),
@@ -1895,9 +1921,11 @@ def customer_order_details(order_id):
                c.phone AS customer_phone, c.created_at AS customer_created_at
         FROM dbo.orders o
         LEFT JOIN dbo.customers c ON o.customer_id = c.id
-        WHERE o.id = ? AND (LOWER(o.email) = LOWER(?) OR o.customer_id = ?)
+        WHERE o.id = ?
+          AND (o.customer_id = ?
+               OR (o.customer_id IS NULL AND LOWER(o.email) = LOWER(?)))
         """,
-        (order_id, customer_email, customer_id),
+        (order_id, customer_id, customer_email),
     )
     if not order:
         flash("Order not found.", "error")
@@ -2078,6 +2106,16 @@ def api_create_order():
     if errors:
         return jsonify({"ok": False, "errors": errors, "error": "Validation failed."}), 400
 
+    # When a customer is logged in, bind the order to their authenticated
+    # session (customer_id and email) rather than trusting the browser-supplied
+    # email. Guest checkouts keep the form-supplied values.
+    session_customer_id = session.get("customer_id")
+    if session_customer_id:
+        cust = fetch_one("SELECT id, email FROM dbo.customers WHERE id=?", (session_customer_id,))
+        if cust:
+            payload["customer_id"] = session_customer_id
+            payload["email"] = cust["email"]
+
     # Idempotency: prevent duplicate order submissions with the same key
     idem_key = request.headers.get("Idempotency-Key")
     if idem_key:
@@ -2090,7 +2128,7 @@ def api_create_order():
         conn = get_db_connection()
         cur = conn.cursor()
         temporary_tracking_number = f"TEMP-{secrets.token_hex(16).upper()}"
-        new_id = _insert_order(cur, temporary_tracking_number, payload)
+        new_id = _insert_order(cur, temporary_tracking_number, payload, payload.get("customer_id"))
         tracking_number = generate_tracking_number(new_id)
         if is_using_mariadb() or is_using_mariadb_pymysql() or is_using_postgresql():
             cur.execute("UPDATE orders SET tracking_number = %s WHERE id = %s", (tracking_number, new_id))
@@ -2101,7 +2139,7 @@ def api_create_order():
         if idem_key:
             mark_idempotency_result(idem_key, result)
         try:
-            socketio.emit("order_created", {
+            emit_payload = {
                 "id": new_id,
                 "tracking_number": tracking_number,
                 "full_name": payload["full_name"],
@@ -2111,7 +2149,12 @@ def api_create_order():
                 "destination": payload["destination"],
                 "status": "pending",
                 "submission_date": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            }, to="admins")
+            }
+            socketio.emit("order_created", emit_payload, to="admins")
+            # Notify the customer who placed the order so their dashboard can
+            # refresh without a full page reload (e.g. across tabs).
+            if payload.get("customer_id"):
+                socketio.emit("order_created", emit_payload, to=f"customer_{payload['customer_id']}")
         except Exception:
             app.logger.exception("Failed to emit order_created event.")
         return jsonify(result), 201
@@ -2132,7 +2175,7 @@ def api_track_order(tracking_number):
         return jsonify({"ok": False, "error": "A tracking number is required."}), 400
     order = fetch_one(
         """
-        SELECT tracking_number, status, submission_date, updated_at, approved_at, rejected_at
+        SELECT tracking_number, status, submission_date, updated_at, approved_at, rejected_at, customer_id, email
         FROM dbo.orders
         WHERE tracking_number = ?
         """,
@@ -2140,6 +2183,15 @@ def api_track_order(tracking_number):
     )
     if not order:
         return jsonify({"ok": False, "error": "No order was found for that tracking number."}), 404
+
+    # When a customer is logged in, they may only track their own orders.
+    session_customer_id = session.get("customer_id")
+    if session_customer_id:
+        order_customer_id = order.get("customer_id") if isinstance(order, dict) else order["customer_id"]
+        order_email = order.get("email") if isinstance(order, dict) else order["email"]
+        cust = fetch_one("SELECT id, email FROM dbo.customers WHERE id=?", (session_customer_id,))
+        if cust and (int(order_customer_id or 0) != int(cust["id"]) or str(order_email or "").lower() != str(cust["email"]).lower()):
+            return jsonify({"ok": False, "error": "No order was found for that tracking number."}), 404
 
     status = str(order["status"] or "").lower()
     if status not in ORDER_STATUSES:
