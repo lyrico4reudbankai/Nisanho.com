@@ -13,6 +13,10 @@ function initNisanhoRealtime() {
     socket = io({
       transports: ['websocket', 'polling'],
       timeout: 20000,
+      withCredentials: true,
+      auth: {
+        csrf_token: csrf,
+      },
       reconnectionAttempts: Infinity,
       reconnectionDelay: 1000,
       reconnectionDelayMax: 5000,
@@ -59,6 +63,20 @@ function initNisanhoRealtime() {
 
   let adminNotifUnreadCount = 0;
   let customerNotifUnreadCount = 0;
+
+  // Duplicate-event protection across tabs/reconnects.
+  const seenEventIds = new Set();
+  function isSeen(id) {
+    if (!id) return false;
+    if (seenEventIds.has(id)) return true;
+    seenEventIds.add(id);
+    // Keep the set bounded so it doesn't grow unboundedly in long sessions.
+    if (seenEventIds.size > 500) {
+      const first = seenEventIds.values().next().value;
+      if (first !== undefined) seenEventIds.delete(first);
+    }
+    return false;
+  }
 
   async function loadCustomerNotifications() {
     try {
@@ -117,6 +135,73 @@ function initNisanhoRealtime() {
     } else {
       badge.classList.add('hidden');
     }
+  }
+
+  // Prepend a notification to the customer dropdown list (if present) so the
+  // user sees it immediately without opening/reopening the dropdown.
+  function prependCustomerNotification(data) {
+    const list = document.getElementById('customer-notification-list');
+    if (!list || !data) return;
+    const id = data.id || data.notification_id || data.message_id || data.order_id;
+    if (isSeen('cust-notif-' + id)) return;
+    const isUnread = true;
+    const date = new Date().toLocaleString();
+    const preview = (data.content || data.notification_content || 'New notification').length > 80
+      ? (data.content || data.notification_content || 'New notification').substring(0, 80) + '…'
+      : (data.content || data.notification_content || 'New notification');
+    const typeLabel = getNotificationTypeLabel(data.notification_type || data.type || 'new_message');
+    const item = document.createElement('div');
+    item.className = 'notification-item p-3 bg-slate-800/40 border-l-2 border-l-cyan-400 border-b border-slate-700/30 cursor-pointer hover:bg-slate-800/20 transition-colors';
+    item.onclick = () => { if (window.openCustomerNotification) window.openCustomerNotification(data.id || id); };
+    item.innerHTML =
+      '<div class="flex justify-between items-start gap-2">' +
+      '<div class="flex-1 min-w-0">' +
+      '<div class="flex items-baseline gap-2">' +
+      '<div class="text-sm font-semibold text-slate-100 truncate">' + escapeHtml(typeLabel) + '</div>' +
+      '<div class="text-[10px] text-slate-500">' + escapeHtml(date) + '</div>' +
+      '</div>' +
+      '<div class="text-sm text-slate-400 mt-1 truncate">' + escapeHtml(preview) + '</div>' +
+      '</div>' +
+      '<div class="w-2 h-2 rounded-full bg-orange-500 flex-shrink-0"></div>' +
+      '</div>';
+    const empty = list.querySelector('.text-center');
+    if (empty) empty.remove();
+    list.prepend(item);
+    updateCustomerBadge(customerNotifUnreadCount + 1);
+  }
+
+  // Prepend a notification to the admin dropdown list (if present).
+  function prependAdminNotification(data) {
+    const list = document.getElementById('notification-list');
+    if (!list || !data) return;
+    const id = data.id || data.notification_id || data.message_id || data.order_id;
+    if (isSeen('admin-notif-' + id)) return;
+    const customerName = data.customer_name || 'Customer';
+    const date = new Date().toLocaleString();
+    const preview = (data.content || data.notification_content || 'New notification').length > 60
+      ? (data.content || data.notification_content || 'New notification').substring(0, 60) + '…'
+      : (data.content || data.notification_content || 'New notification');
+    const item = document.createElement('div');
+    item.className = 'notification-item p-3 bg-slate-800/40 border-l-2 border-l-cyan-400 border-b border-slate-700/30 cursor-pointer hover:bg-slate-800/20 transition-colors';
+    item.onclick = () => { if (typeof openNotification === 'function') openNotification(data.id || id, data.conversation_id); };
+    item.innerHTML =
+      '<div class="flex justify-between items-start gap-2">' +
+      '<div class="flex-1 min-w-0">' +
+      '<div class="flex items-baseline gap-2">' +
+      '<div class="text-sm font-semibold text-slate-100 truncate">' + escapeHtml(customerName) + '</div>' +
+      '<div class="text-[10px] text-slate-500">' + escapeHtml(date) + '</div>' +
+      '</div>' +
+      '<div class="text-sm text-slate-400 mt-1 truncate">' + escapeHtml(preview) + '</div>' +
+      '</div>' +
+      '<div class="w-2 h-2 rounded-full bg-orange-500 flex-shrink-0"></div>' +
+      '</div>';
+    const empty = list.querySelector('.text-center');
+    if (empty) empty.remove();
+    list.prepend(item);
+    const badge = document.getElementById('notification-badge');
+    const current = badge && !badge.classList.contains('hidden') ? parseInt(badge.textContent, 10) || 0 : 0;
+    if (badge) { badge.textContent = current + 1; badge.classList.remove('hidden'); }
+    adminNotifUnreadCount = current + 1;
   }
 
   window.openCustomerNotification = async function(notificationId) {
@@ -274,7 +359,12 @@ function initNisanhoRealtime() {
 
   socket.on('connect', () => {
     setConnectionStatus('connected');
-    if (isAdmin) socket.emit('join_chat', {});
+  });
+
+  socket.on('auth_ok', (data) => {
+    if (data && data.role === 'admin') {
+      socket.emit('join_chat', {});
+    }
     // join specific chat room if on chat page
     const cbox = document.getElementById('chat-messages');
     if (cbox && cbox.dataset.conversationId) socket.emit('join_chat', { conversation_id: Number(cbox.dataset.conversationId) });
@@ -285,6 +375,11 @@ function initNisanhoRealtime() {
     startSyncTimer();
   });
 
+  socket.on('auth_failed', (data) => {
+    setConnectionStatus('offline');
+    toast((data && data.error) || 'Session expired. Please reload and sign in again.', 'error');
+  });
+
   socket.on('disconnect', (reason) => {
     // io client disconnect is intentional; otherwise the manager auto-reconnects.
     setConnectionStatus(reason === 'io client disconnect' ? 'offline' : 'reconnecting');
@@ -292,14 +387,41 @@ function initNisanhoRealtime() {
 
   socket.on('connect_error', () => setConnectionStatus('reconnecting'));
 
-  socket.on('reconnect', () => {
+  socket.on('reconnect', async () => {
     // Catch up on anything missed while disconnected (e.g. Render spin-down).
     lastMsgId = 0;
     setConnectionStatus('connected');
-    refreshUnread();
+    // Re-authenticate/re-join rooms on reconnect.
+    socket.emit('join_chat', {});
+    const cbox = document.getElementById('chat-messages');
+    if (cbox && cbox.dataset.conversationId) socket.emit('join_chat', { conversation_id: Number(cbox.dataset.conversationId) });
+    const aform = document.getElementById('admin-chat-form');
+    if (aform && aform.dataset.conversationId) socket.emit('join_chat', { conversation_id: Number(aform.dataset.conversationId) });
     syncChatHistory(false);
-    if (isAdmin) { softRefreshOrdersSection(); softRefreshConversationList(); }
-    if (isCustomer) softRefreshCustomerOrders();
+    refreshUnread();
+    // Fetch missed notifications after reconnection.
+    if (isAdmin) {
+      try {
+        const r = await fetch('/api/admin/notifications', { headers: { 'Accept': 'application/json' } });
+        const d = await r.json();
+        if (d && d.ok && Array.isArray(d.notifications) && d.notifications.length) {
+          // Mark the most recent as seen so we don't re-render old ones on reconnect.
+          d.notifications.slice(0, 5).forEach((n) => isSeen('admin-notif-' + (n.id || n.notification_id)));
+        }
+      } catch (e) {}
+      softRefreshOrdersSection();
+      softRefreshConversationList();
+    }
+    if (isCustomer) {
+      try {
+        const r = await fetch('/api/customer/notifications', { headers: { 'Accept': 'application/json' } });
+        const d = await r.json();
+        if (d && d.ok && Array.isArray(d.notifications) && d.notifications.length) {
+          d.notifications.slice(0, 5).forEach((n) => isSeen('cust-notif-' + (n.id || n.notification_id)));
+        }
+      } catch (e) {}
+      softRefreshCustomerOrders();
+    }
     startSyncTimer();
   });
 
@@ -427,6 +549,7 @@ function initNisanhoRealtime() {
   }
 
   socket.on('order_created', (data) => {
+    if (!data || isSeen('order-created-' + data.id)) return;
     if (isCustomer) {
       softRefreshCustomerOrders();
       return;
@@ -442,7 +565,7 @@ function initNisanhoRealtime() {
   });
 
   socket.on('order_status', (data) => {
-    if (!data) return;
+    if (!data || isSeen('order-status-' + data.id + '-' + data.status)) return;
     if (isAdmin) toast('Order #' + data.id + ' is now ' + data.status, 'info');
     if (isCustomer) toast('Your order ' + (data.tracking_number || ('#' + data.id)) + ' is now ' + data.status, 'success');
     const pill = document.querySelector('[data-order-status-for="' + data.id + '"]');
@@ -459,6 +582,7 @@ function initNisanhoRealtime() {
   socket.on('chat_message', (payload) => {
     if (!payload || !payload.message) return;
     const msg = payload.message;
+    if (isSeen('chat-msg-' + msg.id)) return;
     const cbox = document.getElementById('chat-messages');
     const convId = cbox && cbox.dataset.conversationId ? Number(cbox.dataset.conversationId) : (document.getElementById('admin-chat-form') ? Number(document.getElementById('admin-chat-form').dataset.conversationId) : null);
     if (convId && Number(payload.conversation_id) === convId) {
@@ -479,6 +603,7 @@ function initNisanhoRealtime() {
 
   socket.on('admin_notification', (data) => {
     if (!isAdmin || !data) return;
+    if (isSeen('admin-notif-' + (data.id || data.notification_id || data.message_id || data.order_id || Math.random()))) return;
     adminNotifUnreadCount += 1;
     const badge = document.getElementById('notification-badge');
     if (badge) { badge.textContent = adminNotifUnreadCount; badge.classList.remove('hidden'); }
@@ -486,21 +611,23 @@ function initNisanhoRealtime() {
     toast(`New message from ${escapeHtml(customerName)}`, 'info');
     playNotificationSound();
     refreshUnread();
+    prependAdminNotification(data);
   });
 
   socket.on('customer_notification', (data) => {
     if (!isCustomer || !data) return;
+    if (isSeen('cust-notif-' + (data.id || data.notification_id || data.message_id || data.order_id || Math.random()))) return;
     customerNotifUnreadCount += 1;
     const badge = document.getElementById('customer-notification-badge');
     if (badge) { badge.textContent = customerNotifUnreadCount; badge.classList.remove('hidden'); }
-    const content = data.content || 'New notification';
+    const content = data.content || data.notification_content || 'New notification';
     toast(content, 'info');
     playNotificationSound();
     refreshUnread();
-    // If dropdown is open, reload it
+    prependCustomerNotification(data);
+    // If dropdown is open, reload it to show full list
     const dropdown = document.getElementById('customer-notification-dropdown');
     if (dropdown && !dropdown.classList.contains('hidden')) {
-      // We'll just trigger a reload
       loadCustomerNotifications();
     }
   });

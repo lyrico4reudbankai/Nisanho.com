@@ -3536,16 +3536,25 @@ def create_customer_notification(customer_id: int, content: str, notif_type: str
 # Socket.IO
 @socketio.on('connect')
 def on_connect():
-    if session.get('admin_id'):
-        if not _validate_session_auth("admin_users", session.get("admin_id"), session.get("auth_version")):
+    admin_id = session.get('admin_id')
+    customer_id = session.get('customer_id')
+    auth_version = session.get('auth_version')
+
+    if admin_id:
+        if not _validate_session_auth("admin_users", admin_id, auth_version):
+            emit('auth_failed', {'error': 'Session expired. Please reload and sign in again.'})
             return False
         join_room('admins')
-        emit('connected', {'role': 'admin'})
-    elif session.get('customer_id'):
-        if not _validate_session_auth("customers", session.get("customer_id"), session.get("auth_version")):
+        emit('auth_ok', {'role': 'admin'})
+    elif customer_id:
+        if not _validate_session_auth("customers", customer_id, auth_version):
+            emit('auth_failed', {'error': 'Session expired. Please reload and sign in again.'})
             return False
-        join_room(f"customer_{session['customer_id']}")
-        emit('connected', {'role': 'customer'})
+        join_room(f"customer_{customer_id}")
+        emit('auth_ok', {'role': 'customer'})
+    else:
+        emit('auth_failed', {'error': 'Not authenticated.'})
+        return False
 
 
 @socketio.on('join_chat')
@@ -3554,12 +3563,16 @@ def on_join_chat(data=None):
     data = data or {}
     conv_id = data.get('conversation_id')
     if session.get('admin_id') and conv_id:
+        if not _validate_session_auth("admin_users", session.get("admin_id"), session.get("auth_version")):
+            emit('chat_error', {'error': 'Session expired. Please reload and sign in again.'})
+            return False
         conv = fetch_one('SELECT id FROM dbo.conversations WHERE id=?', (conv_id,))
         if conv:
             join_room(f'chat_{conv_id}')
             emit('joined_chat', {'conversation_id': conv_id})
     elif session.get('customer_id'):
         if not _validate_session_auth("customers", session.get("customer_id"), session.get("auth_version")):
+            emit('chat_error', {'error': 'Session expired. Please reload and sign in again.'})
             return False
         conv = fetch_one('SELECT id FROM dbo.conversations WHERE customer_id=?', (session['customer_id'],))
         if conv:
