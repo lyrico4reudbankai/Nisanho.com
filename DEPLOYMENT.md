@@ -211,3 +211,54 @@ After any database recovery or connection string change:
   provider level (e.g., RDS automated backups).
 - Application data export: no built-in CSV/SQL export tool exists; use direct
   SQL queries against a Neon branch if needed.
+
+---
+
+## Idempotency — limits and behavior
+
+### How idempotency works
+
+Order creation and other write operations use an `Idempotency-Key` header. The
+server derives a key from `(operation_type, user_id, origin, destination)` and
+checks an in-memory store (`_processed_requests`) before performing the write.
+If the key was already processed, the previous result is returned instead of
+repeating the operation. `mark_idempotency_result()` stores the result so
+identical retries return the same response.
+
+### Limits (read before deploying)
+
+1. **In-memory only.** The idempotency store is a Python `dict` in the
+   application process. It is **not** written to the database or any file.
+
+2. **Does not survive restart.** When the Gunicorn worker or the whole app
+   restarts (e.g., Render redeploy, spin-down, or crash), the store is empty.
+   A request with the same idempotency key after a restart will be treated as
+   new and may repeat the operation. This is by design — keys are meant to
+   protect against retries within a single process lifetime, not across
+   redeploys.
+
+3. **Per-process (not shared across workers).** With `gunicorn --workers N`,
+   each worker has its own memory space. A request hitting worker A will not be
+   deduplicated against a request that hit worker B. For single-worker
+   deployments (`--workers 1`) this is not a concern; for multi-worker
+   deployments, duplicate operations are possible across workers.
+
+4. **TTL-pruned after 5 minutes.** Entries are evicted after
+   `_IDEMPOTENCY_TTL_SECONDS` (300s). A retry arriving more than 5 minutes
+   after the original will be treated as new.
+
+5. **No retry-side effect protection.** `db_retry` retries the wrapped function
+   on transient errors (deadlocks, connection timeouts) but does not re-execute
+   a function that already succeeded — it returns the first successful result.
+   Email retries (`email_retry`) may resend an email if the first send
+   succeeded but the response was lost before the client received it (SMTP is
+   fire-and-forget, not transactional).
+
+### Future work
+
+- **PostgreSQL-backed idempotency.** For multi-worker or cross-restart
+  durability, store processed idempotency keys + results in a database table
+  with a TTL column. This would survive restarts and be shared across all
+  workers. Not currently implemented; the in-memory store is sufficient for
+  the single-worker Render starter deployment.
+

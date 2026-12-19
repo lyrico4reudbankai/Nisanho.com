@@ -1806,10 +1806,12 @@ def customer_login():
 def customer_logout():
     if session.get("customer_id"):
         _bump_auth_version("customers", session.get("customer_id"))
-    for k in ("customer_id", "customer_email", "customer_role", "auth_version"):
+    for k in ("customer_id", "customer_email", "customer_role"):
         session.pop(k, None)
     if not session.get("admin_id"):
         session.clear()
+    # auth_version is shared with admin sessions; only drop it when
+    # clearing the whole session so a concurrent admin login survives.
     flash("You have been logged out.", "info")
     return redirect(url_for("customer_home"))
 
@@ -2247,10 +2249,12 @@ def admin_login():
 def admin_logout():
     if session.get("admin_id"):
         _bump_auth_version("admin_users", session.get("admin_id"))
-    for k in ("admin_id", "admin_email", "auth_version"):
+    for k in ("admin_id", "admin_email"):
         session.pop(k, None)
     if not session.get("customer_id"):
         session.clear()
+    # auth_version is shared with customer sessions; only drop it when
+    # clearing the whole session so a concurrent customer login survives.
     flash("You have been logged out.", "info")
     return redirect(url_for("admin_login"))
 
