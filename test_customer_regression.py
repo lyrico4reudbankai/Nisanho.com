@@ -19,6 +19,11 @@ M. Customer notification persistence (admin reply → DB → refresh → API).
 N. Customer order details authorization (own vs other customer vs guest).
 O. Cross-customer dashboard with matching email edge case.
 P. Socket.IO customer authentication, room isolation, and reconnection.
+Q. Customer replies to admin message (two-way conversation).
+R. Page refresh preserves conversation history.
+S. Another customer cannot access a chat conversation.
+T. HTTP fallback works when Socket.IO is unavailable.
+U. Native HTML form fallback (form-urlencoded, no JavaScript).
 
 Run with: DB_TYPE=sqlite .venv/bin/python3 test_customer_regression.py
 """
@@ -865,6 +870,299 @@ def test_p_socketio_customer_auth_and_rooms():
             pass
 
 
+# ---------------------------------------------------------------------------
+# Scenario Q — Customer replies to admin message (two-way conversation)
+# ---------------------------------------------------------------------------
+def test_q_customer_replies_to_admin():
+    print("\n=== Scenario Q: Customer replies to admin message ===")
+    admin_client = te.setup_test_client()
+    customer_client = te.setup_test_client()
+
+    te.setup_test_admin()
+    te.login_admin(admin_client, te.TEST_ADMIN_EMAIL, te.TEST_ADMIN_PASSWORD)
+
+    email = te.unique_email("custQ")
+    te.register_customer(customer_client, email)
+    te.login_customer(customer_client, email)
+
+    # Customer sends first message
+    with customer_client.session_transaction() as sess:
+        csrf_token = sess.get('csrf_token')
+    resp = customer_client.post('/api/chat/customer/messages', json={
+        'body': 'First message from customer',
+        'csrf_token': csrf_token,
+    }, follow_redirects=False)
+    check("Customer first message accepted",
+          resp.status_code == 200 and resp.get_json().get('ok'),
+          f"status={resp.status_code}")
+    conversation_id = resp.get_json().get('conversation_id')
+    check("Conversation created", conversation_id is not None)
+
+    # Admin replies
+    with admin_client.session_transaction() as sess:
+        admin_csrf = sess.get('csrf_token')
+    resp = admin_client.post(
+        f'/api/chat/admin/conversations/{conversation_id}/messages',
+        json={'body': 'Admin reply', 'csrf_token': admin_csrf},
+        follow_redirects=False,
+    )
+    check("Admin reply accepted", resp.status_code == 200 and resp.get_json().get('ok'),
+          f"status={resp.status_code}")
+
+    # Customer replies to admin (second message in conversation)
+    with customer_client.session_transaction() as sess:
+        csrf_token = sess.get('csrf_token')
+    resp = customer_client.post('/api/chat/customer/messages', json={
+        'body': 'Customer reply to admin',
+        'csrf_token': csrf_token,
+    }, follow_redirects=False)
+    check("Customer reply to admin accepted",
+          resp.status_code == 200 and resp.get_json().get('ok'),
+          f"status={resp.status_code}")
+
+    # Customer retrieves full conversation history
+    resp = customer_client.get('/api/chat/customer/messages', follow_redirects=False)
+    check("Customer retrieves conversation history",
+          resp.status_code == 200 and resp.get_json().get('ok'),
+          f"status={resp.status_code}")
+    messages = resp.get_json().get('messages', [])
+    check("All 3 messages in history (customer, admin, customer)", len(messages) == 3,
+          f"message count={len(messages)}")
+    check("First message is from customer",
+          messages[0].get('sender_role') == 'customer' and messages[0].get('body') == 'First message from customer',
+          f"messages={messages}")
+    check("Second message is from admin",
+          messages[1].get('sender_role') == 'admin' and messages[1].get('body') == 'Admin reply',
+          f"messages={messages}")
+    check("Third message is from customer",
+          messages[2].get('sender_role') == 'customer' and messages[2].get('body') == 'Customer reply to admin',
+          f"messages={messages}")
+
+
+# ---------------------------------------------------------------------------
+# Scenario R — Page refresh preserves conversation history
+# ---------------------------------------------------------------------------
+def test_r_page_refresh_preserves_history():
+    print("\n=== Scenario R: Page refresh preserves conversation history ===")
+    client = te.setup_test_client()
+    email = te.unique_email("custR")
+    te.register_customer(client, email)
+    te.login_customer(client, email)
+
+    with client.session_transaction() as sess:
+        csrf_token = sess.get('csrf_token')
+    resp = client.post('/api/chat/customer/messages', json={
+        'body': 'Message before refresh',
+        'csrf_token': csrf_token,
+    }, follow_redirects=False)
+    check("Message sent before refresh",
+          resp.status_code == 200 and resp.get_json().get('ok'),
+          f"status={resp.status_code}")
+
+    # Simulate page refresh by making a new request to the chat page
+    resp = client.get('/customer/chat', follow_redirects=False)
+    check("Chat page loads after refresh",
+          resp.status_code == 200,
+          f"status={resp.status_code}")
+    html = resp.get_data(as_text=True)
+    check("Message appears in server-rendered HTML after refresh",
+          'Message before refresh' in html,
+          f"HTML length={len(html)}")
+
+    # API also returns the message after refresh
+    resp = client.get('/api/chat/customer/messages', follow_redirects=False)
+    check("API returns message after refresh",
+          resp.status_code == 200 and resp.get_json().get('ok'),
+          f"status={resp.status_code}")
+    messages = resp.get_json().get('messages', [])
+    check("Message before refresh in API history",
+          any(m.get('body') == 'Message before refresh' for m in messages),
+          f"messages={messages}")
+
+
+# ---------------------------------------------------------------------------
+# Scenario S — Another customer cannot access a chat conversation
+# ---------------------------------------------------------------------------
+def test_s_other_customer_cannot_access_conversation():
+    print("\n=== Scenario S: Another customer cannot access a conversation ===")
+    client_a = te.setup_test_client()
+    client_b = te.setup_test_client()
+
+    email_a = te.unique_email("custSa")
+    email_b = te.unique_email("custSb")
+    te.register_customer(client_a, email_a)
+    te.register_customer(client_b, email_b)
+    te.login_customer(client_a, email_a)
+    te.login_customer(client_b, email_b)
+
+    # Customer A sends a message and gets a conversation
+    with client_a.session_transaction() as sess:
+        csrf_a = sess.get('csrf_token')
+        customer_id_a = sess.get('customer_id')
+    resp = client_a.post('/api/chat/customer/messages', json={
+        'body': 'Customer A private message',
+        'csrf_token': csrf_a,
+    }, follow_redirects=False)
+    check("Customer A message sent",
+          resp.status_code == 200 and resp.get_json().get('ok'),
+          f"status={resp.status_code}")
+    conversation_id = resp.get_json().get('conversation_id')
+    check("Conversation created for customer A", conversation_id is not None)
+
+    # Customer B retrieves their own messages (should NOT see customer A's)
+    resp = client_b.get('/api/chat/customer/messages', follow_redirects=False)
+    check("Customer B API returns their own conversation",
+          resp.status_code == 200 and resp.get_json().get('ok'),
+          f"status={resp.status_code}")
+    messages_b = resp.get_json().get('messages', [])
+    check("Customer B does not see customer A's message",
+          not any(m.get('body') == 'Customer A private message' for m in messages_b),
+          f"customer B messages={messages_b}")
+
+    # Customer B sends their own message (gets their own conversation)
+    with client_b.session_transaction() as sess:
+        csrf_b = sess.get('csrf_token')
+    resp = client_b.post('/api/chat/customer/messages', json={
+        'body': 'Customer B message',
+        'csrf_token': csrf_b,
+    }, follow_redirects=False)
+    check("Customer B can send their own message",
+          resp.status_code == 200 and resp.get_json().get('ok'),
+          f"status={resp.status_code}")
+    check("Customer B gets a different conversation",
+          resp.get_json().get('conversation_id') != conversation_id,
+          f"conversation_id_b={resp.get_json().get('conversation_id')}, conversation_id_a={conversation_id}")
+
+
+# ---------------------------------------------------------------------------
+# Scenario T — HTTP fallback works when Socket.IO is unavailable
+# ---------------------------------------------------------------------------
+def test_t_http_fallback_when_socketio_unavailable():
+    print("\n=== Scenario T: HTTP fallback when Socket.IO unavailable ===")
+    client = te.setup_test_client()
+    email = te.unique_email("custT")
+    te.register_customer(client, email)
+    te.login_customer(client, email)
+
+    with client.session_transaction() as sess:
+        csrf_token = sess.get('csrf_token')
+
+    # 1. Send message via HTTP (no Socket.IO)
+    resp = client.post('/api/chat/customer/messages', json={
+        'body': 'HTTP fallback message',
+        'csrf_token': csrf_token,
+    }, follow_redirects=False)
+    check("HTTP fallback: message sent",
+          resp.status_code == 200 and resp.get_json().get('ok'),
+          f"status={resp.status_code}")
+
+    # 2. Retrieve messages via HTTP
+    resp = client.get('/api/chat/customer/messages', follow_redirects=False)
+    check("HTTP fallback: messages retrieved",
+          resp.status_code == 200 and resp.get_json().get('ok'),
+          f"status={resp.status_code}")
+    messages = resp.get_json().get('messages', [])
+    check("HTTP fallback: message in history",
+          any(m.get('body') == 'HTTP fallback message' for m in messages),
+          f"messages={messages}")
+
+    # 3. Unread count via HTTP
+    resp = client.get('/api/chat/customer/unread-count', follow_redirects=False)
+    check("HTTP fallback: unread count endpoint works",
+          resp.status_code == 200,
+          f"status={resp.status_code}")
+
+    # 4. Customer notifications via HTTP
+    resp = client.get('/api/customer/notifications', follow_redirects=False)
+    check("HTTP fallback: customer notifications endpoint works",
+          resp.status_code == 200,
+          f"status={resp.status_code}")
+
+
+# ---------------------------------------------------------------------------
+# Scenario U — Native HTML form fallback (form-urlencoded, no JavaScript)
+# ---------------------------------------------------------------------------
+def test_u_native_html_form_fallback():
+    print("\n=== Scenario U: Native HTML form fallback ===")
+    client = te.setup_test_client()
+    email = te.unique_email("custU")
+    te.register_customer(client, email)
+    te.login_customer(client, email)
+
+    with client.session_transaction() as sess:
+        csrf_token = sess.get('csrf_token')
+
+    # Submit form-urlencoded data (as a native HTML form would), NOT JSON.
+    # The route must accept this and redirect back to the chat page.
+    resp = client.post('/api/chat/customer/messages', data={
+        'body': 'Native form fallback message',
+        'csrf_token': csrf_token,
+    }, follow_redirects=False, content_type='application/x-www-form-urlencoded')
+    check("Native form: redirects to chat page (302)",
+          resp.status_code == 302,
+          f"status={resp.status_code}, location={resp.headers.get('Location')}")
+    check("Native form: redirect target is /customer/chat",
+          '/customer/chat' in resp.headers.get('Location', ''),
+          f"location={resp.headers.get('Location')}")
+
+    # Follow the redirect and verify the message appears
+    resp = client.get('/customer/chat', follow_redirects=False)
+    check("Native form: chat page loads after redirect",
+          resp.status_code == 200,
+          f"status={resp.status_code}")
+    html = resp.get_data(as_text=True)
+    check("Native form: message appears in server-rendered HTML",
+          'Native form fallback message' in html,
+          f"HTML length={len(html)}")
+
+    # Verify the message is also retrievable via the API
+    resp = client.get('/api/chat/customer/messages', follow_redirects=False)
+    check("Native form: API returns the message",
+          resp.status_code == 200 and resp.get_json().get('ok'),
+          f"status={resp.status_code}")
+    messages = resp.get_json().get('messages', [])
+    check("Native form: message body in API history",
+          any(m.get('body') == 'Native form fallback message' for m in messages),
+          f"messages={messages}")
+
+    # Second native form submission (consecutive replies work)
+    with client.session_transaction() as sess:
+        csrf_token = sess.get('csrf_token')
+    resp = client.post('/api/chat/customer/messages', data={
+        'body': 'Second native form message',
+        'csrf_token': csrf_token,
+    }, follow_redirects=False, content_type='application/x-www-form-urlencoded')
+    check("Native form: second message redirects to chat page",
+          resp.status_code == 302,
+          f"status={resp.status_code}")
+
+    resp = client.get('/api/chat/customer/messages', follow_redirects=False)
+    messages = resp.get_json().get('messages', [])
+    bodies = [m.get('body') for m in messages]
+    check("Native form: both messages in history (no duplicates lost)",
+          'Native form fallback message' in bodies and 'Second native form message' in bodies,
+          f"bodies={bodies}")
+
+    # Empty body via native form → flash error, redirect back to chat
+    with client.session_transaction() as sess:
+        csrf_token = sess.get('csrf_token')
+    resp = client.post('/api/chat/customer/messages', data={
+        'body': '',
+        'csrf_token': csrf_token,
+    }, follow_redirects=False, content_type='application/x-www-form-urlencoded')
+    check("Native form: empty body redirects (not 400 JSON)",
+          resp.status_code == 302,
+          f"status={resp.status_code}")
+
+    # CSRF rejection: missing csrf_token → 400 (API still protected)
+    resp = client.post('/api/chat/customer/messages', data={
+        'body': 'No CSRF token message',
+    }, follow_redirects=False, content_type='application/x-www-form-urlencoded')
+    check("Native form: missing CSRF token rejected (400)",
+          resp.status_code == 400,
+          f"status={resp.status_code}")
+
+
 def run_all_tests():
     print("=" * 60)
     print("CUSTOMER REGRESSION TESTS (SCENARIOS A-L)")
@@ -886,6 +1184,11 @@ def run_all_tests():
     test_n_customer_order_details_authorization()
     test_o_cross_customer_dashboard_email_edge_case()
     test_p_socketio_customer_auth_and_rooms()
+    test_q_customer_replies_to_admin()
+    test_r_page_refresh_preserves_history()
+    test_s_other_customer_cannot_access_conversation()
+    test_t_http_fallback_when_socketio_unavailable()
+    test_u_native_html_form_fallback()
 
     print("\n" + "=" * 60)
     print(f"CUSTOMER REGRESSION RESULTS: {passed} PASSED, {failed} FAILED")

@@ -3515,10 +3515,17 @@ def _api_customer_chat_messages(customer_id: int):
         mark_messages_read(conv['id'], 'customer')
         msgs = list_messages(conv['id'])
         return jsonify({'ok': True, 'conversation_id': conv['id'], 'messages': [serialize_message(m) for m in msgs]})
+    # Accept both JSON (AJAX/fetch) and form-urlencoded (native HTML form
+    # fallback when JavaScript is unavailable or fails).
     data = request.get_json(silent=True) or {}
+    if not data and request.form:
+        data = request.form.to_dict()
     body = (data.get('body') or '').strip()
     if not body:
-        return jsonify({'ok': False, 'error': 'Message cannot be empty.'}), 400
+        if request.is_json:
+            return jsonify({'ok': False, 'error': 'Message cannot be empty.'}), 400
+        flash('Message cannot be empty.', 'error')
+        return redirect(url_for('customer_chat'))
     cust = fetch_one('SELECT full_name FROM dbo.customers WHERE id=?', (customer_id,))
     msg = save_chat_message(conv['id'], 'customer', customer_id, (cust or {}).get('full_name') or session.get('customer_email'), body)
     payload = {'conversation_id': conv['id'], 'message': serialize_message(msg)}
@@ -3543,6 +3550,11 @@ def _api_customer_chat_messages(customer_id: int):
         }, to='admins')
     except Exception:
         app.logger.exception("Failed to create admin notifications for new customer message")
+    # Native HTML form fallback: redirect back to chat page with flash.
+    # AJAX/fetch calls (request.is_json) get JSON as before.
+    if not request.is_json:
+        flash('Message sent.', 'success')
+        return redirect(url_for('customer_chat'))
     return jsonify({'ok': True, **payload})
 
 

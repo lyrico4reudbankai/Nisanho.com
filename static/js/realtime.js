@@ -732,13 +732,23 @@ function initNisanhoRealtime() {
     const submitBtn = form.querySelector('button[type="submit"], input[type="submit"]');
     const originalBtnHtml = submitBtn ? submitBtn.innerHTML : null;
     let sending = false;
+
+    // Enter-to-send: Submit on Enter (without Shift), newline on Shift+Enter.
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey && !sending) {
+        e.preventDefault();
+        form.requestSubmit ? form.requestSubmit() : form.dispatchEvent(new Event('submit', { cancelable: true }));
+      }
+    });
+
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
-      if (sending) return; // prevent duplicate sends on double-click/Enter spam
+      if (sending) return;
       const body = (input.value || '').trim();
       if (!body) return;
       const url = postUrlFn(form);
       sending = true;
+      form.setAttribute('data-sending', 'true');
       if (submitBtn) {
         submitBtn.disabled = true;
         submitBtn.innerHTML = '<i class="fa-solid fa-paper-plane mr-2"></i>Sending…';
@@ -762,6 +772,7 @@ function initNisanhoRealtime() {
         toast('Failed to send message. Check your connection and try again — your text is kept.', 'error');
       } finally {
         sending = false;
+        form.removeAttribute('data-sending');
         if (submitBtn) {
           submitBtn.disabled = false;
           if (originalBtnHtml !== null) submitBtn.innerHTML = originalBtnHtml;

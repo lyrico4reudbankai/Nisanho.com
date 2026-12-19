@@ -54,7 +54,7 @@
           <div class="empty-state" id="chat-empty">No messages yet. Send a message to start the conversation.</div>
           {% endfor %}
         </div>
-        <form id="customer-chat-form" class="mt-3 flex gap-2 items-end border-t border-slate-700/40 pt-3" data-conversation-id="{{ conversation.id }}">
+        <form id="customer-chat-form" class="mt-3 flex gap-2 items-end border-t border-slate-700/40 pt-3" data-conversation-id="{{ conversation.id }}" action="/api/chat/customer/messages" method="POST">
           <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
           <textarea id="customer-chat-input" class="input-field min-h-[44px] max-h-32" rows="2" placeholder="Type your message..." required></textarea>
           <button type="submit" class="btn-cyan px-4 py-2.5 rounded-lg font-semibold h-[44px]"><i class="fa-solid fa-paper-plane"></i></button>
