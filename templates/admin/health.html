@@ -60,6 +60,22 @@
   </div>
 </div>
 
+<!-- Alert state -->
+<div class="bg-slate-800/50 border border-slate-700/50 rounded-xl p-5">
+  <div class="flex items-center justify-between mb-4">
+    <h3 class="text-sm font-semibold text-slate-100 uppercase tracking-wide">Owner Alerts</h3>
+    <span class="text-xs text-slate-400">{{ alert_state.alerts_sent }} sent</span>
+  </div>
+  <div class="text-sm text-slate-400 space-y-1">
+    <div>Owner email configured: {% if alert_state.owner_email_configured %}<span class="text-emerald-400">Yes</span>{% else %}<span class="text-rose-400">No (set OWNER_ALERT_EMAIL)</span>{% endif %}</div>
+    <div>Cooldown: {{ alert_state.cooldown_seconds }}s | Threshold: {{ alert_state.error_threshold }} errors</div>
+    <div>Consecutive DB failures: <span class="{% if alert_state.consecutive_db_failures > 0 %}text-rose-400{% else %}text-emerald-400{% endif %}">{{ alert_state.consecutive_db_failures }}</span></div>
+    {% if alert_state.grouped_error_types %}
+    <div class="text-xs text-rose-400 mt-1">Grouped errors: {{ alert_state.grouped_error_types|join(', ') }}</div>
+    {% endif %}
+  </div>
+</div>
+
 <!-- Recent errors -->
 <div class="bg-slate-800/50 border border-slate-700/50 rounded-xl p-5">
   <div class="flex items-center justify-between mb-4">

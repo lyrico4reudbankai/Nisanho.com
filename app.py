@@ -45,6 +45,11 @@ from reliability import (
     get_error_count_since,
     set_health,
     get_health_state,
+    get_alert_state,
+    should_send_alert,
+    send_owner_alert,
+    record_alert_sent,
+    init_sentry,
     db_retry,
     email_retry,
     check_idempotency,
@@ -136,6 +141,9 @@ limiter = Limiter(
     storage_uri=os.getenv("RATELIMIT_STORAGE_URL", "memory://"),
     default_limits=[os.getenv("RATELIMIT_DEFAULT", "200 per day")],
 )
+
+# Optional Sentry integration (only if SENTRY_DSN is set)
+init_sentry()
 
 
 # ---------------------------------------------------------------------------
@@ -2931,6 +2939,7 @@ def admin_health():
         recent_errors=get_recent_errors(50),
         slow_requests=get_slow_requests(threshold_ms=2000, limit=20),
         correlation_id=get_correlation_id(),
+        alert_state=get_alert_state(),
     )
 
 
@@ -2997,6 +3006,20 @@ def health_ready():
     except Exception as e:
         db_error = str(e)[:200]
         set_health("db", False, db_error)
+        if _OWNER_ALERT_EMAIL and should_send_alert("database_connection_error", request.path, is_db_failure=True):
+            ok, err = send_owner_alert(
+                subject="[Nisanho] Database connectivity failure",
+                body=(
+                    "Nisanho database connectivity check failed.\n\n"
+                    f"Error: {db_error}\n"
+                    f"Path: {request.path}\n"
+                    f"Correlation ID: {cid}\n"
+                ),
+            )
+            if ok:
+                record_alert_sent()
+            else:
+                app.logger.warning("Failed to send owner alert for DB outage: %s", err)
     if db_ok:
         set_health("db", True)
     return jsonify({
