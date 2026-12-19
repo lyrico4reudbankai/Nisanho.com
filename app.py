@@ -1514,8 +1514,15 @@ def _validate_session_auth(table, user_id, auth_version):
             _translate_query(f"SELECT auth_version FROM {_auth_table(table)} WHERE id = ?"), (user_id,)
         )
     except Exception:
-        app.logger.exception("Auth version lookup failed for %s id=%s.", table, user_id)
-        return False
+        # Transient DB failure during auth validation must NOT clear the
+        # session or reject the request. Fail-open for availability: log the
+        # error and let the request proceed. Auth version will be validated on
+        # the next successful DB query. Returning False here would cause
+        # login_required to session.clear() and Socket.IO on_connect to emit
+        # auth_failed, logging the user out and breaking real-time notifications
+        # during a transient DB blip.
+        app.logger.exception("Auth version lookup failed for %s id=%s; failing open.", table, user_id)
+        return True
     return row is not None and int(row.get("auth_version") or 0) == int(auth_version)
 
 
