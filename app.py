@@ -1553,7 +1553,7 @@ def login_required(view):
     def wrapped(*args, **kwargs):
         if not session.get("admin_id"):
             return redirect(url_for("admin_login", next=request.path))
-        authenticated, available = _validate_session_auth("admin_users", session.get("admin_id"), session.get("auth_version"))
+        authenticated, available = _validate_session_auth("admin_users", session.get("admin_id"), session.get("admin_auth_version"))
         if not available:
             # DB unreachable: preserve session, return 503, retry on next request.
             if request.path.startswith("/api/"):
@@ -1791,12 +1791,17 @@ def customer_login():
         )
         valid = bool(customer and customer.get("is_active", 1) and customer.get("password_hash") and check_password_hash(customer["password_hash"], password))
         if valid:
-            # Regenerate session to prevent session fixation
-            session.clear()
+            # Do not wipe a concurrent admin session in the same browser; only
+            # reset customer-related keys so admin and customer authentication
+            # stay isolated across tabs and concurrent requests.
+            for k in ("customer_id", "customer_email", "customer_role",
+                      "customer_auth_version", "auth_version"):
+                session.pop(k, None)
             session["customer_id"] = customer["id"]
             session["customer_email"] = customer["email"]
             session["customer_role"] = "customer"
             session["auth_version"] = int(customer.get("auth_version") or 0)
+            session["customer_auth_version"] = int(customer.get("auth_version") or 0)
             session.permanent = request.form.get("remember") == "on"
             get_csrf_token()
             next_url = request.args.get("next") or request.form.get("next")
@@ -1819,12 +1824,10 @@ def customer_login():
 def customer_logout():
     if session.get("customer_id"):
         _bump_auth_version("customers", session.get("customer_id"))
-    for k in ("customer_id", "customer_email", "customer_role"):
+    for k in ("customer_id", "customer_email", "customer_role", "customer_auth_version"):
         session.pop(k, None)
     if not session.get("admin_id"):
         session.clear()
-    # auth_version is shared with admin sessions; only drop it when
-    # clearing the whole session so a concurrent admin login survives.
     flash("You have been logged out.", "info")
     return redirect(url_for("customer_home"))
 
@@ -1834,7 +1837,7 @@ def customer_required(view):
     def wrapped(*args, **kwargs):
         if not session.get("customer_id"):
             return redirect(url_for("customer_login", next=request.path))
-        authenticated, available = _validate_session_auth("customers", session.get("customer_id"), session.get("auth_version"))
+        authenticated, available = _validate_session_auth("customers", session.get("customer_id"), session.get("customer_auth_version"))
         if not available:
             if request.path.startswith("/api/"):
                 return jsonify({"ok": False, "error": "Authentication service temporarily unavailable."}), 503
@@ -2239,11 +2242,16 @@ def admin_login():
             return render_template("admin/login.html", next=request.args.get("next", "")), 503
         valid = bool(user and user.get("is_active", 0) and check_password_hash(user["password_hash"], password))
         if valid:
-            # Regenerate session to prevent session fixation
-            session.clear()
+            # Do not wipe a concurrent customer session in the same browser;
+            # only reset admin-related keys so admin and customer
+            # authentication stay isolated across tabs and requests.
+            for k in ("admin_id", "admin_email", "admin_auth_version",
+                      "auth_version"):
+                session.pop(k, None)
             session["admin_id"] = user["id"]
             session["admin_email"] = user["email"]
             session["auth_version"] = int(user.get("auth_version") or 0)
+            session["admin_auth_version"] = int(user.get("auth_version") or 0)
             session.permanent = request.form.get("remember") == "on"
             get_csrf_token()
             next_url = request.args.get("next") or request.form.get("next")
@@ -2267,12 +2275,10 @@ def admin_login():
 def admin_logout():
     if session.get("admin_id"):
         _bump_auth_version("admin_users", session.get("admin_id"))
-    for k in ("admin_id", "admin_email"):
+    for k in ("admin_id", "admin_email", "admin_auth_version"):
         session.pop(k, None)
     if not session.get("customer_id"):
         session.clear()
-    # auth_version is shared with customer sessions; only drop it when
-    # clearing the whole session so a concurrent customer login survives.
     flash("You have been logged out.", "info")
     return redirect(url_for("admin_login"))
 
@@ -3825,10 +3831,9 @@ def create_customer_notification(customer_id: int, content: str, notif_type: str
 def on_connect():
     admin_id = session.get('admin_id')
     customer_id = session.get('customer_id')
-    auth_version = session.get('auth_version')
 
     if admin_id:
-        authenticated, available = _validate_session_auth("admin_users", admin_id, auth_version)
+        authenticated, available = _validate_session_auth("admin_users", admin_id, session.get("admin_auth_version"))
         if not available:
             emit('auth_failed', {'error': 'Authentication service temporarily unavailable. Please reconnect.'})
             return False
@@ -3838,7 +3843,7 @@ def on_connect():
         join_room('admins')
         emit('auth_ok', {'role': 'admin'})
     elif customer_id:
-        authenticated, available = _validate_session_auth("customers", customer_id, auth_version)
+        authenticated, available = _validate_session_auth("customers", customer_id, session.get("customer_auth_version"))
         if not available:
             emit('auth_failed', {'error': 'Authentication service temporarily unavailable. Please reconnect.'})
             return False
@@ -3858,7 +3863,7 @@ def on_join_chat(data=None):
     data = data or {}
     conv_id = data.get('conversation_id')
     if session.get('admin_id') and conv_id:
-        authenticated, available = _validate_session_auth("admin_users", session.get("admin_id"), session.get("auth_version"))
+        authenticated, available = _validate_session_auth("admin_users", session.get("admin_id"), session.get("admin_auth_version"))
         if not available:
             emit('chat_error', {'error': 'Authentication service temporarily unavailable. Please reconnect.'})
             return False
@@ -3870,7 +3875,7 @@ def on_join_chat(data=None):
             join_room(f'chat_{conv_id}')
             emit('joined_chat', {'conversation_id': conv_id})
     elif session.get('customer_id'):
-        authenticated, available = _validate_session_auth("customers", session.get("customer_id"), session.get("auth_version"))
+        authenticated, available = _validate_session_auth("customers", session.get("customer_id"), session.get("customer_auth_version"))
         if not available:
             emit('chat_error', {'error': 'Authentication service temporarily unavailable. Please reconnect.'})
             return False
@@ -3887,7 +3892,7 @@ def on_join_chat(data=None):
 def on_chat_send(data):
     data = data or {}
     if session.get('admin_id'):
-        authenticated, available = _validate_session_auth("admin_users", session.get("admin_id"), session.get("auth_version"))
+        authenticated, available = _validate_session_auth("admin_users", session.get("admin_id"), session.get("admin_auth_version"))
         if not available:
             emit('chat_error', {'error': 'Authentication service temporarily unavailable. Please retry.'})
             return
@@ -3895,7 +3900,7 @@ def on_chat_send(data):
             emit('chat_error', {'error': 'Session expired. Please reload and sign in again.'})
             return
     elif session.get('customer_id'):
-        authenticated, available = _validate_session_auth("customers", session.get("customer_id"), session.get("auth_version"))
+        authenticated, available = _validate_session_auth("customers", session.get("customer_id"), session.get("customer_auth_version"))
         if not available:
             emit('chat_error', {'error': 'Authentication service temporarily unavailable. Please retry.'})
             return
