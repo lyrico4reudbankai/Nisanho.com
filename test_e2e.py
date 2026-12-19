@@ -14,6 +14,7 @@ from unittest.mock import patch
 sys.path.insert(0, '/home/bankai/Downloads/nisanho')
 
 from app import app, get_db_connection, _translate_query, generate_password_hash
+from reliability import make_idempotency_key
 
 # Test utilities
 TEST_ADMIN_EMAIL = 'test_admin@nisanho.com'
@@ -1437,6 +1438,212 @@ def test_session_rejected_after_auth_version_bump():
     assert '/login' in resp.headers.get('Location', ''), resp.headers.get('Location')
 
 
+# -----------------------------------------------------------------------
+# Reliability tests
+# -----------------------------------------------------------------------
+
+def test_health_live_endpoint():
+    """GET /health returns 200 with ok=true."""
+    print("\n=== Test: Health liveness endpoint ===")
+    client = setup_test_client()
+    r = client.get('/health', headers={'Accept': 'application/json'})
+    assert r.status_code == 200, r.status_code
+    d = r.get_json()
+    assert d.get('ok') is True, d
+    assert d.get('status') == 'live', d
+    cid = d.get('correlation_id')
+    assert cid and len(cid) == 16, d
+    # Correlation ID echoed in response headers
+    assert r.headers.get('X-Correlation-ID') == cid, r.headers
+    print("✓ /health returns 200 with correlation ID")
+
+
+def test_health_ready_endpoint():
+    """GET /health/ready checks database connectivity."""
+    print("\n=== Test: Health readiness endpoint ===")
+    client = setup_test_client()
+    r = client.get('/health/ready', headers={'Accept': 'application/json'})
+    assert r.status_code in (200, 503), r.status_code
+    d = r.get_json()
+    assert 'ok' in d, d
+    assert 'checks' in d, d
+    assert 'database' in d['checks'], d
+    print(f"✓ /health/ready returns {r.status_code}, db ok={d['checks']['database'].get('ok')}")
+
+
+def test_health_full_endpoint():
+    """GET /health/full aggregates all dependency checks."""
+    print("\n=== Test: Health full endpoint ===")
+    client = setup_test_client()
+    r = client.get('/health/full', headers={'Accept': 'application/json'})
+    assert r.status_code in (200, 503), r.status_code
+    d = r.get_json()
+    assert 'ok' in d, d
+    assert 'status' in d, d
+    assert 'checks' in d, d
+    assert 'database' in d['checks'], d
+    assert 'socketio' in d['checks'], d
+    print(f"✓ /health/full returns {r.status_code}, status={d['status']}")
+
+
+def test_correlation_id_propagation():
+    """Correlation ID is generated and echoed in response headers."""
+    print("\n=== Test: Correlation ID propagation ===")
+    client = setup_test_client()
+    custom_cid = 'abcd1234efgh5678'
+    r = client.get('/health', headers={'Accept': 'application/json', 'X-Correlation-ID': custom_cid})
+    assert r.status_code == 200, r.status_code
+    d = r.get_json()
+    assert d.get('correlation_id') == custom_cid, d
+    assert r.headers.get('X-Correlation-ID') == custom_cid, r.headers
+    print("✓ Correlation ID propagated in response header")
+
+
+def test_reliability_js_error_endpoint():
+    """POST /api/reliability/js-error accepts frontend error beacons."""
+    print("\n=== Test: JS error beacon endpoint ===")
+    client = setup_test_client()
+    r = client.post('/api/reliability/js-error',
+                    json={'cid': 'test1234', 'type': 'js_error', 'message': 'Test frontend error'},
+                    headers={'Accept': 'application/json', 'Content-Type': 'application/json'})
+    assert r.status_code == 200, r.status_code
+    d = r.get_json()
+    assert d.get('ok') is True, d
+    print("✓ JS error beacon accepted")
+
+
+def test_admin_health_page_access():
+    """GET /admin/health requires admin login and returns 200."""
+    print("\n=== Test: Admin health page access ===")
+    client = setup_test_client()
+    # Without login -> redirect to login
+    r = client.get('/admin/health', follow_redirects=False)
+    assert r.status_code == 302, r.status_code
+    assert '/admin/login' in r.headers.get('Location', ''), r.headers.get('Location')
+
+    # With admin login -> 200
+    login_admin(client)
+    r = client.get('/admin/health', headers={'Accept': 'text/html'})
+    assert r.status_code == 200, r.status_code
+    html = r.get_data(as_text=True)
+    assert 'System Health' in html, html
+    assert 'Database' in html, html
+    assert 'Socket.IO' in html, html
+    assert 'Recent Errors' in html, html
+    print("✓ /admin/health returns 200 for authenticated admin")
+
+
+def test_idempotent_order_creation():
+    """Same order payload submitted twice creates only one order (idempotency key)."""
+    print("\n=== Test: Idempotent order creation ===")
+    client = setup_test_client()
+    email = unique_email('idem')
+    order_payload = {
+        'fullName': 'Idempotency Test',
+        'companyName': 'Test Co',
+        'email': email,
+        'phone': '+639171234567',
+        'service': 'Air Freight',
+        'origin': 'Manila',
+        'destination': 'Los Angeles',
+        'weight': '100kg',
+        'cargoType': 'General',
+        'message': 'idempotency test',
+    }
+    idem_key = make_idempotency_key('order', email, order_payload['origin'], order_payload['destination'])
+
+    # First submission
+    r1 = client.post('/api/orders', json=order_payload,
+                     headers={'Accept': 'application/json', 'Idempotency-Key': idem_key})
+    assert r1.status_code in (200, 201), r1.status_code
+    d1 = r1.get_json()
+    order_id_1 = d1.get('order_id')
+
+    # Second submission with same idempotency key
+    r2 = client.post('/api/orders', json=order_payload,
+                     headers={'Accept': 'application/json', 'Idempotency-Key': idem_key})
+    assert r2.status_code in (200, 201), r2.status_code
+    d2 = r2.get_json()
+    order_id_2 = d2.get('order_id')
+
+    # Same order ID means idempotency worked (duplicate prevented)
+    assert order_id_1 == order_id_2, f"order IDs differ: {order_id_1} vs {order_id_2}"
+    print(f"✓ Idempotent order creation: order {order_id_1} created once")
+
+
+def test_db_retry_transient_failure():
+    """db_retry retries transient failures and raises non-transient ones."""
+    print("\n=== Test: DB retry with transient failure ===")
+    from reliability import db_retry
+
+    # Simulate a transient failure that succeeds on retry
+    attempts = []
+    def flaky():
+        attempts.append(1)
+        if len(attempts) < 2:
+            raise Exception("Deadlock found when trying to get lock")
+        return "success"
+    result = db_retry(flaky, max_attempts=4, base_delay=0.01, max_delay=0.1,
+                      deadlock_check=lambda e: "Deadlock" in str(e))
+    assert result == "success", result
+    assert len(attempts) == 2, attempts
+    print("✓ db_retry retries transient failure and succeeds")
+
+    # Non-transient failure should raise immediately
+    def permanent():
+        raise Exception("Column not found")
+    try:
+        db_retry(permanent, max_attempts=4, base_delay=0.01, max_delay=0.1,
+                 deadlock_check=lambda e: "Deadlock" in str(e))
+        assert False, "Should have raised"
+    except Exception as e:
+        assert "Column not found" in str(e), e
+    print("✓ db_retry raises non-transient failure immediately")
+
+
+def test_email_retry_transient_failure():
+    """email_retry retries transient SMTP failures."""
+    print("\n=== Test: Email retry ===")
+    from reliability import email_retry
+
+    attempts = []
+    def flaky_send(to, subject, body, html=None):
+        attempts.append(1)
+        if len(attempts) < 2:
+            return False, "SMTP connection refused"
+        return True, None
+    success, err = email_retry(flaky_send, 'test@test.com', 'Subject', 'Body',
+                               max_attempts=3, base_delay=0.01, max_delay=0.1)
+    assert success is True, (success, err)
+    assert err is None, err
+    assert len(attempts) == 2, attempts
+    print("✓ email_retry retries transient failure and succeeds")
+
+    # Permanent failure
+    def always_fail(to, subject, body, html=None):
+        return False, "Permanent SMTP failure"
+    success, err = email_retry(always_fail, 'test@test.com', 'Subject', 'Body',
+                               max_attempts=3, base_delay=0.01, max_delay=0.1)
+    assert success is False, (success, err)
+    assert err == "Permanent SMTP failure", err
+    print("✓ email_retry returns failure after exhausting retries")
+
+
+def test_health_endpoint_no_sensitive_data():
+    """Health endpoints do not expose credentials, DB URLs, or customer data."""
+    print("\n=== Test: Health endpoint data safety ===")
+    client = setup_test_client()
+    for path in ['/health', '/health/ready', '/health/db', '/health/socketio', '/health/full']:
+        r = client.get(path, headers={'Accept': 'application/json'})
+        body = r.get_data(as_text=True)
+        # Should not contain DATABASE_URL, MAIL_PASSWORD, secret key, etc.
+        assert 'DATABASE_URL' not in body, path
+        assert 'MAIL_PASSWORD' not in body, path
+        assert 'SECRET_KEY' not in body, path
+        assert 'password' not in body.lower(), path
+    print("✓ Health endpoints do not expose sensitive data")
+
+
 def run_all_tests():
     """Run all tests and report results."""
     # Setup test admin user
@@ -1481,6 +1688,16 @@ def run_all_tests():
         test_logout_invalidates_session_cookie_server_side,
         test_admin_logout_invalidates_session_cookie_server_side,
         test_session_rejected_after_auth_version_bump,
+        test_health_live_endpoint,
+        test_health_ready_endpoint,
+        test_health_full_endpoint,
+        test_correlation_id_propagation,
+        test_reliability_js_error_endpoint,
+        test_admin_health_page_access,
+        test_idempotent_order_creation,
+        test_db_retry_transient_failure,
+        test_email_retry_transient_failure,
+        test_health_endpoint_no_sensitive_data,
     ]
     
     passed = 0

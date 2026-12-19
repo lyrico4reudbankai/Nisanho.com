@@ -16,6 +16,7 @@
       <a href="{{ url_for('admin_customers') }}" class="nav-link {% if request.endpoint in ['admin_customers','admin_customer_details'] %}active{% endif %}"><i class="fa-solid fa-users icon-w"></i> Customers</a>
       <a href="{{ url_for('admin_messages') }}" class="nav-link {% if request.endpoint == 'admin_messages' %}active{% endif %}"><i class="fa-solid fa-envelope icon-w"></i> Messages</a>
       <a href="{{ url_for('admin_chat') }}" class="nav-link {% if request.endpoint == 'admin_chat' %}active{% endif %}"><i class="fa-solid fa-comments icon-w"></i> Live Chat <span id="admin-chat-badge" class="hidden ml-2 inline-flex items-center justify-center min-w-[1.25rem] h-5 px-1.5 rounded-full bg-orange-500 text-white text-xs font-bold">0</span></a>
+      <a href="{{ url_for('admin_health') }}" class="nav-link {% if request.endpoint == 'admin_health' %}active{% endif %}"><i class="fa-solid fa-heartbeat icon-w"></i> System Health</a>
       <a href="{{ url_for('customer_home') }}" class="nav-link"><i class="fa-solid fa-globe icon-w"></i> Customer Site</a>
     </nav>
     <div class="mt-6 p-3 rounded-xl border border-slate-700/60 bg-slate-900/40">

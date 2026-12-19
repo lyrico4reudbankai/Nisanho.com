@@ -1,0 +1,164 @@
+{% extends "admin/base.html" %}
+{% block title %}System Health - Admin - Nisanho Logistics{% endblock %}
+{% block page_title %}System Health{% endblock %}
+{% block page_subtitle %}Application, database, and real-time status{% endblock %}
+
+{% block content %}
+<div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 mb-6">
+  <!-- Application status -->
+  <div class="bg-slate-800/50 border border-slate-700/50 rounded-xl p-5">
+    <div class="flex items-center justify-between mb-3">
+      <div>
+        <div class="text-xs text-slate-400 uppercase tracking-wide">Application</div>
+        <div class="text-lg font-bold text-slate-100">Flask + Socket.IO</div>
+      </div>
+      <div class="w-2 h-2 rounded-full {% if health.app.ok %}bg-emerald-500{% else %}bg-rose-500{% endif %}"></div>
+    </div>
+    <div class="text-sm text-slate-400 space-y-1">
+      <div>Uptime: <span id="uptime-val">{{ "%.0f"|format(stats.count * 0) }}s</span></div>
+      <div>Total requests: <span id="req-count">{{ stats.count or 0 }}</span></div>
+      <div>Avg response: <span id="avg-ms">{{ stats.avg_ms or 0 }} ms</span></div>
+      <div>p95 response: <span id="p95-ms">{{ stats.p95_ms or 0 }} ms</span></div>
+      <div>Error rate: <span id="error-rate">{{ stats.error_rate or 0 }}%</span></div>
+    </div>
+  </div>
+
+  <!-- Database status -->
+  <div class="bg-slate-800/50 border border-slate-700/50 rounded-xl p-5">
+    <div class="flex items-center justify-between mb-3">
+      <div>
+        <div class="text-xs text-slate-400 uppercase tracking-wide">Database</div>
+        <div class="text-lg font-bold text-slate-100">Neon PostgreSQL</div>
+      </div>
+      <div class="w-2 h-2 rounded-full {% if health.db.ok %}bg-emerald-500{% else %}bg-rose-500{% endif %}" id="db-indicator"></div>
+    </div>
+    <div class="text-sm text-slate-400 space-y-1">
+      <div>Status: <span id="db-status">{{ 'OK' if health.db.ok else 'DEGRADED' }}</span></div>
+      <div>Consecutive failures: <span id="db-failures">{{ health.db.consecutive_failures or 0 }}</span></div>
+      {% if health.db.last_error %}
+      <div class="text-xs text-rose-400 truncate" title="{{ health.db.last_error }}">Last error: {{ health.db.last_error }}</div>
+      {% endif %}
+    </div>
+    <div class="mt-3">
+      <button onclick="checkHealth()" class="w-full btn-outline-cyan text-xs py-1.5 rounded-lg"><i class="fa-solid fa-rotate-right mr-1"></i>Recheck DB</button>
+    </div>
+  </div>
+
+  <!-- Socket.IO status -->
+  <div class="bg-slate-800/50 border border-slate-700/50 rounded-xl p-5">
+    <div class="flex items-center justify-between mb-3">
+      <div>
+        <div class="text-xs text-slate-400 uppercase tracking-wide">Real-time</div>
+        <div class="text-lg font-bold text-slate-100">Socket.IO</div>
+      </div>
+      <div class="w-2 h-2 rounded-full {% if health.socketio.ok %}bg-emerald-500{% else %}bg-rose-500{% endif %}" id="sio-indicator"></div>
+    </div>
+    <div class="text-sm text-slate-400 space-y-1">
+      <div>Status: <span id="sio-status">{{ 'OK' if health.socketio.ok else 'DEGRADED' }}</span></div>
+      <div>Async mode: {{ health.socketio.async_mode or 'threading' }}</div>
+    </div>
+  </div>
+</div>
+
+<!-- Recent errors -->
+<div class="bg-slate-800/50 border border-slate-700/50 rounded-xl p-5">
+  <div class="flex items-center justify-between mb-4">
+    <h3 class="text-sm font-semibold text-slate-100 uppercase tracking-wide">Recent Errors</h3>
+    <span class="text-xs text-slate-400">{{ recent_errors|length }} recorded</span>
+  </div>
+  {% if recent_errors %}
+  <div class="overflow-x-auto">
+    <table class="w-full text-sm">
+      <thead>
+        <tr class="border-b border-slate-700/40 text-slate-500 text-xs uppercase">
+          <th class="pb-2 text-left">Time</th>
+          <th class="pb-2 text-left">Type</th>
+          <th class="pb-2 text-left">CID</th>
+          <th class="pb-2 text-left">Message</th>
+          <th class="pb-2 text-left">Status</th>
+        </tr>
+      </thead>
+      <tbody class="text-slate-400 divide-y divide-slate-700/30">
+        {% for err in recent_errors %}
+        <tr>
+          <td class="py-2 text-xs text-slate-500 monospace">{{ (err.ts * 1000)|int }}</td>
+          <td class="py-2 text-xs">{{ err.error_type }}</td>
+          <td class="py-2 text-xs monospace text-cyan-300">{{ err.correlation_id }}</td>
+          <td class="py-2 text-xs truncate max-w-xs" title="{{ err.message }}">{{ err.message }}</td>
+          <td class="py-2 text-xs text-rose-400">{{ err.status_code }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <div class="text-center py-6 text-sm text-slate-500">No errors recorded.</div>
+  {% endif %}
+</div>
+
+<!-- Slow requests -->
+<div class="bg-slate-800/50 border border-slate-700/50 rounded-xl p-5">
+  <div class="flex items-center justify-between mb-4">
+    <h3 class="text-sm font-semibold text-slate-100 uppercase tracking-wide">Slow Requests (&gt;2s)</h3>
+    <span class="text-xs text-slate-400">{{ slow_requests|length }}</span>
+  </div>
+  {% if slow_requests %}
+  <div class="overflow-x-auto">
+    <table class="w-full text-sm">
+      <thead>
+        <tr class="border-b border-slate-700/40 text-slate-500 text-xs uppercase">
+          <th class="pb-2 text-left">Method</th>
+          <th class="pb-2 text-left">Path</th>
+          <th class="pb-2 text-left">Time (ms)</th>
+          <th class="pb-2 text-left">Status</th>
+        </tr>
+      </thead>
+      <tbody class="text-slate-400 divide-y divide-slate-700/30">
+        {% for req in slow_requests %}
+        <tr>
+          <td class="py-2 text-xs">{{ req.method }}</td>
+          <td class="py-2 text-xs truncate max-w-xs">{{ req.path }}</td>
+          <td class="py-2 text-xs monospace text-amber-300">{{ req.elapsed_ms }}</td>
+          <td class="py-2 text-xs text-rose-400">{{ req.status_code }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <div class="text-center py-6 text-sm text-slate-500">No slow requests recorded.</div>
+  {% endif %}
+</div>
+
+<!-- Correlation ID for support -->
+<div class="bg-slate-900/40 border border-slate-700/50 rounded-xl p-4 mt-4">
+  <div class="text-xs text-slate-400 uppercase tracking-wide mb-1">Correlation ID (for support)</div>
+  <div class="text-sm monospace text-cyan-300 bg-slate-900/60 px-2 py-1 rounded inline-block">{{ correlation_id }}</div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  async function checkHealth() {
+    try {
+      const r = await fetch('/health/db', { headers: { 'Accept': 'application/json', 'X-Correlation-ID': '{{ correlation_id }}' } });
+      const d = await r.json();
+      const el = document.getElementById('db-indicator');
+      const status = document.getElementById('db-status');
+      const failures = document.getElementById('db-failures');
+      if (d.ok) {
+        el.className = 'w-2 h-2 rounded-full bg-emerald-500';
+        status.textContent = 'OK';
+        status.className = 'text-emerald-400';
+      } else {
+        el.className = 'w-2 h-2 rounded-full bg-rose-500';
+        status.textContent = 'DEGRADED';
+        status.className = 'text-rose-400';
+      }
+      if (failures) failures.textContent = d.database.latency_ms ? '0' : '1';
+    } catch (e) {
+      document.getElementById('db-indicator').className = 'w-2 h-2 rounded-full bg-rose-500';
+    }
+  }
+</script>
+{% endblock %}

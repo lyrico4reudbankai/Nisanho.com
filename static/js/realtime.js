@@ -255,6 +255,91 @@ function initNisanhoRealtime() {
     return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   }
 
+  // -----------------------------------------------------------------------
+  // JavaScript error tracking (bounded, no PII)
+  // -----------------------------------------------------------------------
+  const jsErrors = [];
+  const MAX_JS_ERRORS = 50;
+
+  function recordJsError(type, message, source, lineno, colno) {
+    const entry = {
+      ts: Date.now(),
+      type,
+      message: String(message || '').slice(0, 300),
+      source: String(source || '').slice(0, 200),
+      line: lineno || 0,
+      col: colno || 0,
+    };
+    jsErrors.push(entry);
+    if (jsErrors.length > MAX_JS_ERRORS) jsErrors.shift();
+    // Log to server-side error log via beacon (best-effort, no credentials)
+    try {
+      navigator.sendBeacon('/api/reliability/js-error', JSON.stringify({
+        cid: window.__nisanhoCorrelationId || '',
+        type: entry.type,
+        message: entry.message,
+      }));
+    } catch (e) {}
+  }
+
+  window.addEventListener('error', (evt) => {
+    recordJsError('js_error', evt.message, evt.filename, evt.lineno, evt.colno);
+  });
+
+  window.addEventListener('unhandledrejection', (evt) => {
+    recordJsError('unhandled_promise_rejection', String(evt.reason || evt.reason && evt.reason.message || ''), '', 0, 0);
+  });
+
+  // -----------------------------------------------------------------------
+  // Socket.IO health state
+  // -----------------------------------------------------------------------
+  window.__nisanhoSocketHealth = {
+    connected: false,
+    reconnects: 0,
+    lastConnectTs: 0,
+    lastDisconnectTs: 0,
+    authOk: false,
+    authFailed: false,
+    jsErrorCount: () => jsErrors.length,
+  };
+
+  const origSetConnectionStatus = setConnectionStatus;
+  setConnectionStatus = function(state) {
+    if (typeof origSetConnectionStatus === 'function') origSetConnectionStatus(state);
+    window.__nisanhoSocketHealth.connected = (state === 'connected');
+    if (state === 'connected') {
+      window.__nisanhoSocketHealth.lastConnectTs = Date.now();
+      window.__nisanhoSocketHealth.authOk = true;
+      window.__nisanhoSocketHealth.authFailed = false;
+    } else if (state === 'reconnecting') {
+      window.__nisanhoSocketHealth.reconnects += 1;
+      window.__nisanhoSocketHealth.lastDisconnectTs = Date.now();
+    } else if (state === 'offline') {
+      window.__nisanhoSocketHealth.connected = false;
+      window.__nisanhoSocketHealth.authFailed = true;
+    }
+  };
+
+  const _socketOn = socket.on.bind(socket);
+  socket.on = function(event, handler) {
+    if (event === 'auth_ok') {
+      const wrapped = (data) => {
+        window.__nisanhoSocketHealth.authOk = true;
+        window.__nisanhoSocketHealth.authFailed = false;
+        return handler(data);
+      };
+      return _socketOn(event, wrapped);
+    }
+    if (event === 'auth_failed') {
+      const wrapped = (data) => {
+        window.__nisanhoSocketHealth.authFailed = true;
+        return handler(data);
+      };
+      return _socketOn(event, wrapped);
+    }
+    return _socketOn(event, handler);
+  };
+
   function appendChatMessage(msg, mineRole) {
     const box = document.getElementById('chat-messages');
     if (!box) return;

@@ -36,6 +36,27 @@ from itsdangerous import URLSafeTimedSerializer
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 
+from reliability import (
+    generate_correlation_id,
+    set_correlation_id,
+    get_correlation_id,
+    record_error,
+    get_recent_errors,
+    get_error_count_since,
+    set_health,
+    get_health_state,
+    db_retry,
+    email_retry,
+    check_idempotency,
+    mark_idempotency_result,
+    make_idempotency_key,
+    record_request_time,
+    get_request_stats,
+    get_slow_requests,
+)
+
+_RESPONSE_HEADER = "X-Correlation-ID"
+
 load_dotenv()
 
 BASE_DIR = os.path.abspath(os.path.dirname(__file__))
@@ -115,6 +136,48 @@ limiter = Limiter(
     storage_uri=os.getenv("RATELIMIT_STORAGE_URL", "memory://"),
     default_limits=[os.getenv("RATELIMIT_DEFAULT", "200 per day")],
 )
+
+
+# ---------------------------------------------------------------------------
+# Reliability middleware: correlation IDs, request timing, error tracking
+# ---------------------------------------------------------------------------
+
+@app.before_request
+def _reliability_before_request():
+    # Generate or propagate correlation ID for request tracing.
+    cid = request.headers.get("X-Correlation-ID") or generate_correlation_id()
+    set_correlation_id(cid)
+    g._reliability_start = time.monotonic()
+
+
+@app.after_request
+def _reliability_after_request(response):
+    # Echo correlation ID back to the client for client-side tracing.
+    cid = get_correlation_id()
+    if cid:
+        response.headers[_RESPONSE_HEADER] = cid
+
+    # Record request timing and detect slow/error responses.
+    start = getattr(g, "_reliability_start", None)
+    if start is not None:
+        elapsed_ms = round((time.monotonic() - start) * 1000, 1)
+        record_request_time(request.path, request.method, elapsed_ms, response.status_code)
+        if response.status_code >= 500:
+            record_error(
+                correlation_id=cid or "",
+                error_type="http_500",
+                message=f"{request.method} {request.path} returned {response.status_code}",
+                status_code=response.status_code,
+                path=request.path,
+            )
+        elif elapsed_ms > 2000:
+            app.logger.warning(
+                "Slow request | cid=%s %s %s %sms",
+                cid or "", request.method, request.path, elapsed_ms,
+            )
+
+    return response
+
 
 # Password reset token serializer
 password_reset_serializer = URLSafeTimedSerializer(app.secret_key)
@@ -1512,7 +1575,7 @@ def inject_globals():
 @app.before_request
 def csrf_protect():
     if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
-        if request.path in {"/api/orders", "/api/contact"}:
+        if request.path in {"/api/orders", "/api/contact", "/api/reliability/js-error"}:
             return
         token = session.get("csrf_token")
         sent = request.headers.get("X-CSRFToken") or request.form.get("csrf_token")
@@ -1984,6 +2047,13 @@ def api_create_order():
     if errors:
         return jsonify({"ok": False, "errors": errors, "error": "Validation failed."}), 400
 
+    # Idempotency: prevent duplicate order submissions with the same key
+    idem_key = request.headers.get("Idempotency-Key")
+    if idem_key:
+        is_dup, prev_result = check_idempotency(idem_key)
+        if is_dup and prev_result:
+            return jsonify(prev_result), 200
+
     conn = None
     try:
         conn = get_db_connection()
@@ -1996,6 +2066,9 @@ def api_create_order():
         else:
             cur.execute("UPDATE orders SET tracking_number = ? WHERE id = ?", (tracking_number, new_id))
         conn.commit()
+        result = {"ok": True, "tracking_number": tracking_number, "order_id": new_id}
+        if idem_key:
+            mark_idempotency_result(idem_key, result)
         try:
             socketio.emit("order_created", {
                 "id": new_id,
@@ -2010,7 +2083,7 @@ def api_create_order():
             }, to="admins")
         except Exception:
             app.logger.exception("Failed to emit order_created event.")
-        return jsonify({"ok": True, "tracking_number": tracking_number, "order_id": new_id}), 201
+        return jsonify(result), 201
     except Exception:
         if conn:
             conn.rollback()
@@ -2847,6 +2920,20 @@ def admin_message_reply_retry(message_id, reply_id):
     return redirect(url_for("admin_message_detail", message_id=message_id))
 
 
+@app.route("/admin/health")
+@login_required
+def admin_health():
+    """Admin-facing system health dashboard page."""
+    return render_template(
+        "admin/health.html",
+        health=get_health_state(),
+        stats=get_request_stats(),
+        recent_errors=get_recent_errors(50),
+        slow_requests=get_slow_requests(threshold_ms=2000, limit=20),
+        correlation_id=get_correlation_id(),
+    )
+
+
 @app.before_request
 def _chat_request_start():
     if request.path.startswith("/api/chat/") or request.path in {"/customer/chat", "/admin/chat"}:
@@ -2868,6 +2955,137 @@ def _chat_request_timing(response):
             request.method, request.path, response.status_code, elapsed_ms,
         )
     return response
+
+
+# ---------------------------------------------------------------------------
+# Health endpoints
+# ---------------------------------------------------------------------------
+
+@app.route("/health")
+def health_live():
+    """Liveness probe: application is running.
+
+    Does not check dependencies. Safe to call frequently.
+    """
+    cid = get_correlation_id()
+    return jsonify({
+        "ok": True,
+        "status": "live",
+        "correlation_id": cid,
+        "uptime_seconds": round(time.monotonic() - get_health_state()["app"]["start_time"], 1),
+    }), 200
+
+
+@app.route("/health/ready")
+def health_ready():
+    """Readiness probe: application can serve requests.
+
+    Checks database connectivity. Does not check Socket.IO (client-side).
+    """
+    cid = get_correlation_id()
+    db_ok = False
+    db_error = None
+    try:
+        conn = get_db_connection()
+        try:
+            cur = conn.cursor()
+            cur.execute(_translate_query("SELECT 1"))
+            cur.fetchone()
+            db_ok = True
+        finally:
+            _release_db_connection(conn)
+    except Exception as e:
+        db_error = str(e)[:200]
+        set_health("db", False, db_error)
+    if db_ok:
+        set_health("db", True)
+    return jsonify({
+        "ok": db_ok,
+        "status": "ready" if db_ok else "not_ready",
+        "correlation_id": cid,
+        "checks": {
+            "database": {"ok": db_ok, "error": db_error},
+        },
+    }), 200 if db_ok else 503
+
+
+@app.route("/health/db")
+def health_db():
+    """Detailed database health check."""
+    cid = get_correlation_id()
+    ok = False
+    error = None
+    latency_ms = None
+    try:
+        t0 = time.monotonic()
+        conn = get_db_connection()
+        try:
+            cur = conn.cursor()
+            cur.execute(_translate_query("SELECT 1"))
+            cur.fetchone()
+            ok = True
+        finally:
+            _release_db_connection(conn)
+        latency_ms = round((time.monotonic() - t0) * 1000, 1)
+    except Exception as e:
+        error = str(e)[:300]
+    set_health("db", ok, error)
+    return jsonify({
+        "ok": ok,
+        "correlation_id": cid,
+        "database": {"ok": ok, "latency_ms": latency_ms, "error": error},
+    }), 200 if ok else 503
+
+
+@app.route("/health/socketio")
+def health_socketio():
+    """Socket.IO health: reports whether the server-side Socket.IO instance is initialized."""
+    cid = get_correlation_id()
+    ok = socketio is not None
+    set_health("socketio", ok)
+    return jsonify({
+        "ok": ok,
+        "correlation_id": cid,
+        "socketio": {"ok": ok, "async_mode": socketio.async_mode if socketio else None},
+    }), 200 if ok else 503
+
+
+@app.route("/health/full")
+def health_full():
+    """Aggregate health: all critical dependencies."""
+    cid = get_correlation_id()
+    checks = {}
+
+    # Database
+    db_ok = False
+    db_error = None
+    try:
+        conn = get_db_connection()
+        try:
+            cur = conn.cursor()
+            cur.execute(_translate_query("SELECT 1"))
+            cur.fetchone()
+            db_ok = True
+        finally:
+            _release_db_connection(conn)
+    except Exception as e:
+        db_error = str(e)[:200]
+    checks["database"] = {"ok": db_ok, "error": db_error}
+    set_health("db", db_ok, db_error)
+
+    # Socket.IO
+    sio_ok = socketio is not None
+    checks["socketio"] = {"ok": sio_ok}
+    set_health("socketio", sio_ok)
+
+    all_ok = db_ok and sio_ok
+    return jsonify({
+        "ok": all_ok,
+        "status": "healthy" if all_ok else "degraded",
+        "correlation_id": cid,
+        "checks": checks,
+        "recent_errors": len(get_recent_errors(10)),
+    }), 200 if all_ok else 503
 
 
 @app.errorhandler(400)
@@ -3455,6 +3673,29 @@ def api_customer_notifications_read_all():
     finally:
         if conn:
             _release_db_connection(conn)
+
+
+@app.route('/api/reliability/js-error', methods=['POST'])
+def api_reliability_js_error():
+    """Receive JavaScript error beacons from the frontend.
+
+    No authentication required (beacon from browser). Stores only
+    non-sensitive error metadata with correlation ID.
+    """
+    try:
+        data = request.get_json(silent=True) or {}
+        cid = data.get('cid', '') or get_correlation_id()
+        record_error(
+            correlation_id=cid,
+            error_type='frontend_js_error',
+            message=data.get('message', 'Frontend error')[:300],
+            status_code=0,
+            path=request.path,
+            detail=f"type={data.get('type','')}",
+        )
+    except Exception:
+        app.logger.exception("Failed to record frontend JS error")
+    return jsonify({'ok': True}), 200
 
 
 def mark_customer_notification_read(customer_id: int, notification_id: int) -> bool:
