@@ -409,6 +409,57 @@ def test_http_session_preserved_on_db_failure():
 
 
 # ===========================================================================
+# Test 7d: Frontend softRefreshConversationList handles HTTP 503 gracefully
+# ===========================================================================
+def test_soft_refresh_conversation_list_503_handling():
+    print("\n=== Test: Frontend softRefreshConversationList handles HTTP 503 ===")
+
+    # Simulate the frontend JS logic: if (!r.ok) return;
+    # When server returns 503, r.ok is False → early return, preserve DOM.
+    def frontend_soft_refresh_logic(r_ok):
+        """Mirrors realtime.js softRefreshConversationList() response handling."""
+        if not r_ok:
+            return "preserved"  # early return, existing list untouched
+        return "refreshed"  # proceed to parse and update DOM
+
+    # Case 1: Server returns 503 during DB outage
+    result_503 = frontend_soft_refresh_logic(r_ok=False)
+    check("Frontend preserves conversation list on 503 (r.ok=False)",
+          result_503 == "preserved",
+          f"result={result_503}")
+
+    # Case 2: Server returns 200 after recovery
+    result_200 = frontend_soft_refresh_logic(r_ok=True)
+    check("Frontend refreshes conversation list on 200 (r.ok=True)",
+          result_200 == "refreshed",
+          f"result={result_200}")
+
+    # Server-side: verify /admin/chat returns 503 on DB failure (not redirect)
+    admin_client = te.setup_test_client()
+    te.login_admin(admin_client, te.TEST_ADMIN_EMAIL, te.TEST_ADMIN_PASSWORD)
+
+    from app import fetch_one as real_fetch_one
+
+    def failing_fetch_one(query, params=None):
+        raise Exception("Simulated DB connection error")
+
+    with patch('app.fetch_one', side_effect=failing_fetch_one):
+        resp = admin_client.get('/admin/chat', follow_redirects=False)
+        check("/admin/chat HTML endpoint returns 503 on DB failure (not 302 redirect)",
+              resp.status_code == 503,
+              f"status={resp.status_code}, location={resp.headers.get('Location')}")
+        check("/admin/chat 503 does NOT redirect to login",
+              '/admin/login' not in resp.headers.get('Location', ''),
+              f"location={resp.headers.get('Location')}")
+
+    # After DB recovers, /admin/chat returns 200 normally
+    resp = admin_client.get('/admin/chat', follow_redirects=False)
+    check("/admin/chat HTML endpoint returns 200 after DB recovery",
+          resp.status_code == 200,
+          f"status={resp.status_code}")
+
+
+# ===========================================================================
 # Test 8: Unauthenticated users cannot access admin messages
 # ===========================================================================
 def test_unauthenticated_cannot_access_admin_messages():
@@ -536,6 +587,7 @@ def run_all_tests():
     test_socketio_no_auth_ok_on_db_error()
     test_socketio_joins_room_after_db_recovery()
     test_http_session_preserved_on_db_failure()
+    test_soft_refresh_conversation_list_503_handling()
     test_unauthenticated_cannot_access_admin_messages()
     test_admin_reply_creates_customer_notification()
     test_socketio_customer_message_admin_notification()

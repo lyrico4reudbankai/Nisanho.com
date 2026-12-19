@@ -574,6 +574,14 @@ function initNisanhoRealtime() {
     if (!list) return;
     try {
       const r = await fetch('/admin/chat', { headers: { 'Accept': 'text/html' } });
+      if (!r.ok) {
+        // HTTP 503 or other unsuccessful status during temporary outage:
+        // preserve existing conversation list and return safely.
+        // Do not redirect to login, do not clear auth/session data,
+        // do not show error toasts. Next scheduled sync or successful
+        // reconnect will refresh normally.
+        return;
+      }
       const html = await r.text();
       const doc = new DOMParser().parseFromString(html, 'text/html');
       const fresh = doc.getElementById('conversation-list');
