@@ -490,12 +490,12 @@ function initNisanhoRealtime() {
         const r = await fetch('/api/admin/notifications', { headers: { 'Accept': 'application/json' } });
         const d = await r.json();
         if (d && d.ok && Array.isArray(d.notifications) && d.notifications.length) {
-          // Mark the most recent as seen so we don't re-render old ones on reconnect.
           d.notifications.slice(0, 5).forEach((n) => isSeen('admin-notif-' + (n.id || n.notification_id)));
         }
       } catch (e) {}
-      softRefreshOrdersSection();
-      softRefreshConversationList();
+      // Note: softRefreshOrdersSection/softRefreshConversationList are skipped
+      // here — Socket.IO order_created/order_status events and the periodic
+      // sync timer keep the UI current without expensive full-HTML fetches.
     }
     if (isCustomer) {
       try {
@@ -630,15 +630,16 @@ function initNisanhoRealtime() {
     } catch (e) {}
   }
 
-  // Periodic safety-net sync: even with a live socket, every 20s check the
+  // Periodic safety-net sync: even with a live socket, every 30s check the
   // active conversation for messages missed by another tab/device. Only the
   // active conversation is fetched (cheap), and it is incremental.
+  // Socket.IO is the primary delivery mechanism; this timer is a backstop.
   function startSyncTimer() {
     if (syncTimer) return;
     syncTimer = setInterval(() => {
       syncChatHistory(true);
       refreshUnread();
-    }, 20000);
+    }, 30000);
   }
 
   socket.on('order_created', (data) => {
@@ -823,7 +824,7 @@ function initNisanhoRealtime() {
   refreshUnread();
   syncChatHistory(false);
   startSyncTimer();
-  setInterval(pollFallback, 15000);
+  setInterval(pollFallback, 25000);
 }
 
 if (document.readyState === "loading") {

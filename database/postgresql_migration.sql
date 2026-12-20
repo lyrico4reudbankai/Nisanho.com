@@ -125,6 +125,27 @@ CREATE TABLE IF NOT EXISTS customer_notifications (
     read_at TIMESTAMP NULL
 );
 
+-- Email notification queue: durable queue for outbound emails
+CREATE TABLE IF NOT EXISTS email_notifications (
+    id SERIAL PRIMARY KEY,
+    recipient TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    body TEXT NOT NULL,
+    html_body TEXT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    max_retries INTEGER NOT NULL DEFAULT 3,
+    error_message TEXT NULL,
+    related_type TEXT NULL,
+    related_id INTEGER NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    sent_at TIMESTAMP NULL,
+    next_retry_at TIMESTAMP NULL
+);
+
+CREATE INDEX IF NOT EXISTS IX_email_notifications_status_retry ON email_notifications(status, next_retry_at);
+CREATE INDEX IF NOT EXISTS IX_email_notifications_created ON email_notifications(created_at);
+
 -- Indexes (safe to re-add)
 CREATE INDEX IF NOT EXISTS IX_orders_status ON orders(status);
 CREATE INDEX IF NOT EXISTS IX_orders_email ON orders(email);

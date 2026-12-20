@@ -7,7 +7,7 @@ import html
 import threading
 import time
 from datetime import datetime, timedelta
-from functools import wraps
+from functools import lru_cache, wraps
 from getpass import getpass
 from urllib.parse import urlsplit, urlencode
 
@@ -61,6 +61,160 @@ from reliability import (
 )
 
 _RESPONSE_HEADER = "X-Correlation-ID"
+
+# Cache for _translate_query results: DB type doesn't change at runtime,
+# so translated query strings can be reused across calls. Bounded at 128 entries
+# via functools.lru_cache to prevent unbounded memory growth in long-running
+# processes. Thread-safe under CPython's GIL.
+
+# Email system initialization: thread-safe, lazy, works under Gunicorn
+# (app:app entry point never calls main()). Ensures the email_notifications
+# table exists and the background worker thread is started exactly once.
+_email_system_initialized = False
+_email_system_lock = threading.Lock()
+
+
+def ensure_email_system() -> None:
+    """Create email_notifications table and start the background worker (lazy, thread-safe).
+
+    Safe to call from any thread; initialization happens at most once.
+    Works under Gunicorn (app:app) where main() is never executed.
+
+    The initialized flag is set only after successful database initialization.
+    If initialization fails, the flag remains False so a later call retries.
+    The worker is not started unless table initialization succeeded.
+    """
+    global _email_system_initialized, _email_worker_thread
+    if _email_system_initialized:
+        return
+    with _email_system_lock:
+        if _email_system_initialized:
+            return
+        init_ok = False
+        try:
+            # Create the email_notifications table for the configured DB type.
+            if is_using_postgresql():
+                _init_email_table_postgresql()
+            elif is_using_mariadb() or is_using_mariadb_pymysql():
+                _init_email_table_mariadb()
+            elif is_using_sqlite():
+                _init_email_table_sqlite()
+            init_ok = True
+        except Exception:
+            app.logger.exception("Failed to initialize email_notifications table")
+        if init_ok:
+            # Start the background worker thread directly (avoid reentrant lock via
+            # start_email_worker() -> ensure_email_system()).
+            if _email_worker_thread is None or not _email_worker_thread.is_alive():
+                _email_worker_stop.clear()
+                _email_worker_thread = threading.Thread(target=_email_worker_loop, daemon=True, name="nisanho-email-worker")
+                _email_worker_thread.start()
+            _email_system_initialized = True
+
+
+def _init_email_table_postgresql() -> None:
+    conn = None
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS email_notifications (
+                id SERIAL PRIMARY KEY,
+                recipient TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                body TEXT NOT NULL,
+                html_body TEXT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                retry_count INTEGER NOT NULL DEFAULT 0,
+                max_retries INTEGER NOT NULL DEFAULT 3,
+                error_message TEXT NULL,
+                related_type TEXT NULL,
+                related_id INTEGER NULL,
+                created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+                sent_at TIMESTAMP NULL,
+                next_retry_at TIMESTAMP NULL
+            )
+        """)
+        cur.execute("CREATE INDEX IF NOT EXISTS IX_email_notifications_status_retry ON email_notifications(status, next_retry_at)")
+        cur.execute("CREATE INDEX IF NOT EXISTS IX_email_notifications_created ON email_notifications(created_at)")
+        conn.commit()
+    except Exception:
+        if conn:
+            conn.rollback()
+        raise
+    finally:
+        if conn:
+            _release_db_connection(conn)
+
+
+def _init_email_table_mariadb() -> None:
+    conn = None
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute(_translate_query("""
+            CREATE TABLE IF NOT EXISTS email_notifications (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                recipient VARCHAR(255) NOT NULL,
+                subject VARCHAR(255) NOT NULL,
+                body TEXT NOT NULL,
+                html_body TEXT NULL,
+                status VARCHAR(20) NOT NULL DEFAULT 'pending',
+                retry_count INT NOT NULL DEFAULT 0,
+                max_retries INT NOT NULL DEFAULT 3,
+                error_message TEXT NULL,
+                related_type VARCHAR(50) NULL,
+                related_id INT NULL,
+                created_at DATETIME NOT NULL DEFAULT NOW(),
+                sent_at DATETIME NULL,
+                next_retry_at DATETIME NULL
+            )
+        """))
+        cur.execute(_translate_query("CREATE INDEX IF NOT EXISTS IX_email_notifications_status_retry ON email_notifications(status, next_retry_at)"))
+        cur.execute(_translate_query("CREATE INDEX IF NOT EXISTS IX_email_notifications_created ON email_notifications(created_at)"))
+        conn.commit()
+    except Exception:
+        if conn:
+            conn.rollback()
+        raise
+    finally:
+        if conn:
+            _release_db_connection(conn)
+
+
+def _init_email_table_sqlite() -> None:
+    conn = None
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS email_notifications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                recipient TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                body TEXT NOT NULL,
+                html_body TEXT,
+                status TEXT NOT NULL DEFAULT 'pending',
+                retry_count INTEGER NOT NULL DEFAULT 0,
+                max_retries INTEGER NOT NULL DEFAULT 3,
+                error_message TEXT,
+                related_type TEXT,
+                related_id INTEGER,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                sent_at DATETIME,
+                next_retry_at DATETIME
+            )
+        """)
+        cur.execute("CREATE INDEX IF NOT EXISTS IX_email_notifications_status_retry ON email_notifications(status, next_retry_at)")
+        cur.execute("CREATE INDEX IF NOT EXISTS IX_email_notifications_created ON email_notifications(created_at)")
+        conn.commit()
+    except Exception:
+        if conn:
+            conn.rollback()
+        raise
+    finally:
+        if conn:
+            _release_db_connection(conn)
 
 load_dotenv()
 
@@ -691,6 +845,41 @@ def init_sqlite_db():
         cur.execute("""
             CREATE INDEX IF NOT EXISTS IX_customer_notifications_created ON customer_notifications(created_at)
         """)
+        # Email notification queue: durable queue for outbound emails so that
+        # SMTP failures never block chat messaging and failed emails can be
+        # retried without duplicating messages.
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS email_notifications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                recipient TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                body TEXT NOT NULL,
+                html_body TEXT,
+                status TEXT NOT NULL DEFAULT 'pending',
+                retry_count INTEGER NOT NULL DEFAULT 0,
+                max_retries INTEGER NOT NULL DEFAULT 3,
+                error_message TEXT,
+                related_type TEXT,
+                related_id INTEGER,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                sent_at DATETIME,
+                next_retry_at DATETIME
+            )
+        """)
+        cur.execute("""
+            CREATE INDEX IF NOT EXISTS IX_email_notifications_status_retry ON email_notifications(status, next_retry_at)
+        """)
+        cur.execute("""
+            CREATE INDEX IF NOT EXISTS IX_email_notifications_created ON email_notifications(created_at)
+        """)
+        # Additional indexes for query performance (mirror PostgreSQL migration):
+        cur.execute("CREATE INDEX IF NOT EXISTS IX_orders_status ON orders(status)")
+        cur.execute("CREATE INDEX IF NOT EXISTS IX_orders_email ON orders(email)")
+        cur.execute("CREATE INDEX IF NOT EXISTS IX_orders_customer_id ON orders(customer_id)")
+        cur.execute("CREATE INDEX IF NOT EXISTS IX_customers_email ON customers(email)")
+        cur.execute("CREATE INDEX IF NOT EXISTS IX_chat_messages_conversation_id ON chat_messages(conversation_id, id)")
+        cur.execute("CREATE INDEX IF NOT EXISTS IX_chat_messages_unread ON chat_messages(conversation_id, is_read, sender_role)")
+        cur.execute("CREATE INDEX IF NOT EXISTS IX_conversations_customer_id ON conversations(customer_id)")
         conn.commit()
     finally:
         _release_db_connection(conn)
@@ -724,6 +913,31 @@ def init_admin_notifications_table():
             """))
             cur.execute(_translate_query("""
                 CREATE INDEX IF NOT EXISTS IX_admin_notifications_created ON admin_notifications(created_at)
+            """))
+            # Email notification queue: durable queue for outbound emails
+            cur.execute(_translate_query("""
+                CREATE TABLE IF NOT EXISTS email_notifications (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    recipient VARCHAR(255) NOT NULL,
+                    subject VARCHAR(255) NOT NULL,
+                    body TEXT NOT NULL,
+                    html_body TEXT NULL,
+                    status VARCHAR(20) NOT NULL DEFAULT 'pending',
+                    retry_count INT NOT NULL DEFAULT 0,
+                    max_retries INT NOT NULL DEFAULT 3,
+                    error_message TEXT NULL,
+                    related_type VARCHAR(50) NULL,
+                    related_id INT NULL,
+                    created_at DATETIME NOT NULL DEFAULT NOW(),
+                    sent_at DATETIME NULL,
+                    next_retry_at DATETIME NULL
+                )
+            """))
+            cur.execute(_translate_query("""
+                CREATE INDEX IF NOT EXISTS IX_email_notifications_status_retry ON email_notifications(status, next_retry_at)
+            """))
+            cur.execute(_translate_query("""
+                CREATE INDEX IF NOT EXISTS IX_email_notifications_created ON email_notifications(created_at)
             """))
             conn.commit()
         except Exception:
@@ -848,6 +1062,25 @@ def init_admin_notifications_table():
                     is_read BOOLEAN NOT NULL DEFAULT FALSE,
                     created_at TIMESTAMP NOT NULL DEFAULT NOW(),
                     read_at TIMESTAMP NULL
+                )
+            """)
+            # Email notification queue: durable queue for outbound emails
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS email_notifications (
+                    id SERIAL PRIMARY KEY,
+                    recipient TEXT NOT NULL,
+                    subject TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    html_body TEXT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    retry_count INTEGER NOT NULL DEFAULT 0,
+                    max_retries INTEGER NOT NULL DEFAULT 3,
+                    error_message TEXT NULL,
+                    related_type TEXT NULL,
+                    related_id INTEGER NULL,
+                    created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+                    sent_at TIMESTAMP NULL,
+                    next_retry_at TIMESTAMP NULL
                 )
             """)
             cur.execute("CREATE INDEX IF NOT EXISTS IX_orders_status ON orders(status)")
@@ -1014,101 +1247,236 @@ def mark_all_admin_notifications_read(admin_id: int) -> int:
         if conn:
             _release_db_connection(conn)
 
+@lru_cache(maxsize=128)
 def _translate_query(query: str) -> str:
     """Translate SQL Server syntax to SQLite/MariaDB/PostgreSQL for development."""
     # Handle PostgreSQL (Neon)
     if is_using_postgresql():
         import re
-        query = re.sub(r'\s+WITH\s*\([^)]*\)', '', query, flags=re.IGNORECASE)
-        query = re.sub(r'ISNULL\s*\(([^,]+),\s*([^)]+)\)', r'COALESCE(\1, \2)', query, flags=re.IGNORECASE)
-        query = re.sub(r'SELECT\s+TOP\s*\(\s*\?\s*\)\s+', r'SELECT ', query, flags=re.IGNORECASE)
-        # Capture TOP value before removing it
-        top_match = re.search(r'SELECT\s+TOP\s+(\d+)\s+', query, flags=re.IGNORECASE)
-        query = re.sub(r'SELECT\s+TOP\s+(\d+)\s+', r'SELECT ', query, flags=re.IGNORECASE)
-        if top_match and 'LIMIT' not in query.upper():
+        result = re.sub(r'\s+WITH\s*\([^)]*\)', '', query, flags=re.IGNORECASE)
+        result = re.sub(r'ISNULL\s*\(([^,]+),\s*([^)]+)\)', r'COALESCE(\1, \2)', result, flags=re.IGNORECASE)
+        result = re.sub(r'SELECT\s+TOP\s*\(\s*\?\s*\)\s+', r'SELECT ', result, flags=re.IGNORECASE)
+        top_match = re.search(r'SELECT\s+TOP\s+(\d+)\s+', result, flags=re.IGNORECASE)
+        result = re.sub(r'SELECT\s+TOP\s+(\d+)\s+', r'SELECT ', result, flags=re.IGNORECASE)
+        if top_match and 'LIMIT' not in result.upper():
             limit_val = top_match.group(1)
-            query = query.rstrip().rstrip(';') + f' LIMIT {limit_val}'
-        query = query.replace("?", "%s")
-        query = query.replace("dbo.", "")
-        query = query.replace("GETDATE()", "NOW()")
-        return query
+            result = result.rstrip().rstrip(';') + f' LIMIT {limit_val}'
+        result = result.replace("?", "%s")
+        result = result.replace("dbo.", "")
+        result = result.replace("GETDATE()", "NOW()")
+        return result
 
     # Handle MariaDB (both mysql-connector-python and PyMySQL)
     if is_using_mariadb() or is_using_mariadb_pymysql():
         import re
-        query = re.sub(r'\s+WITH\s*\([^)]*\)', '', query, flags=re.IGNORECASE)
-        query = re.sub(r'ISNULL\s*\(([^,]+),\s*([^)]+)\)', r'COALESCE(\1, \2)', query, flags=re.IGNORECASE)
-        query = re.sub(r'SELECT\s+TOP\s*\(\s*\?\s*\)\s+', r'SELECT ', query, flags=re.IGNORECASE)
-        top_match = re.search(r'SELECT\s+TOP\s+(\d+)\s+', query, flags=re.IGNORECASE)
-        query = re.sub(r'SELECT\s+TOP\s+(\d+)\s+', r'SELECT ', query, flags=re.IGNORECASE)
-        if top_match and 'LIMIT' not in query.upper():
+        result = re.sub(r'\s+WITH\s*\([^)]*\)', '', query, flags=re.IGNORECASE)
+        result = re.sub(r'ISNULL\s*\(([^,]+),\s*([^)]+)\)', r'COALESCE(\1, \2)', result, flags=re.IGNORECASE)
+        result = re.sub(r'SELECT\s+TOP\s*\(\s*\?\s*\)\s+', r'SELECT ', result, flags=re.IGNORECASE)
+        top_match = re.search(r'SELECT\s+TOP\s+(\d+)\s+', result, flags=re.IGNORECASE)
+        result = re.sub(r'SELECT\s+TOP\s+(\d+)\s+', r'SELECT ', result, flags=re.IGNORECASE)
+        if top_match and 'LIMIT' not in result.upper():
             limit_val = top_match.group(1)
-            query = query.rstrip().rstrip(';') + f' LIMIT {limit_val}'
-        query = query.replace("?", "%s")
-        query = query.replace("dbo.", "")
-        query = query.replace("GETDATE()", "NOW()")
-        return query
+            result = result.rstrip().rstrip(';') + f' LIMIT {limit_val}'
+        result = result.replace("?", "%s")
+        result = result.replace("dbo.", "")
+        result = result.replace("GETDATE()", "NOW()")
+        return result
 
     # Handle SQLite
     if is_using_sqlite():
         import re
-        query = query.replace("dbo.", "")
-        query = re.sub(r'ISNULL\s*\(([^,]+),\s*([^)]+)\)', r'COALESCE(\1, \2)', query, flags=re.IGNORECASE)
-        query = re.sub(r'SELECT\s+TOP\s*\(\s*\?\s*\)\s+', r'SELECT ', query, flags=re.IGNORECASE)
-        top_match = re.search(r'SELECT\s+TOP\s+(\d+)\s+', query, flags=re.IGNORECASE)
-        query = re.sub(r'SELECT\s+TOP\s+(\d+)\s+', r'SELECT ', query, flags=re.IGNORECASE)
-        if top_match and 'LIMIT' not in query.upper():
+        result = query.replace("dbo.", "")
+        result = re.sub(r'ISNULL\s*\(([^,]+),\s*([^)]+)\)', r'COALESCE(\1, \2)', result, flags=re.IGNORECASE)
+        result = re.sub(r'SELECT\s+TOP\s*\(\s*\?\s*\)\s+', r'SELECT ', result, flags=re.IGNORECASE)
+        top_match = re.search(r'SELECT\s+TOP\s+(\d+)\s+', result, flags=re.IGNORECASE)
+        result = re.sub(r'SELECT\s+TOP\s+(\d+)\s+', r'SELECT ', result, flags=re.IGNORECASE)
+        if top_match and 'LIMIT' not in result.upper():
             limit_val = top_match.group(1)
-            query = query.rstrip().rstrip(';') + f' LIMIT {limit_val}'
-        query = query.replace("GETDATE()", "CURRENT_TIMESTAMP")
-        return query
+            result = result.rstrip().rstrip(';') + f' LIMIT {limit_val}'
+        result = result.replace("GETDATE()", "CURRENT_TIMESTAMP")
+        result = result.replace("NOW()", "CURRENT_TIMESTAMP")
+        return result
 
     # SQL Server - no translation needed
     return query
 
 
 def send_email(to: str, subject: str, body: str, html: str = None) -> tuple[bool, str | None]:
-    """Send an email via Flask-Mail with a hard timeout.
+    """Queue an email for background delivery via the email_notifications table.
 
-    Returns (success, error_message). The SMTP send runs in a daemon
-    thread joined with a timeout (MAIL_TIMEOUT_SECONDS, default 15s)
-    so a blocked/unreachable SMTP port (e.g. Render Free blocks
-    25/465/587) can never hang a web request or exhaust workers.
+    Returns (True, None) on successful enqueue, (False, error) on DB failure.
+    This function never blocks on SMTP: the actual send is performed by the
+    background email worker thread. SMTP timeouts cannot block web requests
+    or exhaust worker threads.
     """
+    # Ensure the email system is initialized (table + worker) before use.
+    # This is required under Gunicorn (app:app) where main() is never called.
+    ensure_email_system()
     try:
-        timeout = float(os.getenv("MAIL_TIMEOUT_SECONDS", "15"))
-    except (TypeError, ValueError):
-        timeout = 15.0
-    if timeout <= 0:
-        timeout = 15.0
-    try:
-        msg = Message(subject=subject, recipients=[to], body=body, html=html)
+        conn = get_db_connection()
+        # For SQLite, use autocommit mode to ensure data is persisted
+        # immediately and survives connection close in background threads.
+        if is_using_sqlite():
+            conn.isolation_level = None
+        try:
+            cur = conn.cursor()
+            if is_using_postgresql():
+                cur.execute("""
+                    INSERT INTO email_notifications
+                        (recipient, subject, body, html_body, status, retry_count, max_retries,
+                         created_at, next_retry_at)
+                    VALUES (%s, %s, %s, %s, 'pending', 0, 3, NOW(), NOW())
+                    RETURNING id
+                """, (to, subject, body, html))
+                row = cur.fetchone()
+                email_id = row[0] if row else None
+            else:
+                cur.execute(_translate_query("""
+                    INSERT INTO email_notifications
+                        (recipient, subject, body, html_body, status, retry_count, max_retries,
+                         created_at, next_retry_at)
+                    VALUES (?, ?, ?, ?, 'pending', 0, 3, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                """), (to, subject, body, html))
+                email_id = cur.lastrowid
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            _release_db_connection(conn)
+        return True, None
     except Exception as e:
-        app.logger.exception(f"Failed to build email for {to}")
+        app.logger.exception(f"Failed to queue email for {to}")
         return False, str(e)
 
-    outcome: dict = {}
 
-    def _send() -> None:
+# ----------------------------------------------------------------------
+# Background email worker: durable retry queue for outbound emails
+# ----------------------------------------------------------------------
+_email_worker_thread = None
+_email_worker_stop = threading.Event()
+
+
+def _send_one_email(conn, row) -> bool:
+    """Send a single queued email via Flask-Mail. Returns True on success."""
+    try:
+        with app.app_context():
+            msg = Message(subject=row["subject"], recipients=[row["recipient"]],
+                          body=row["body"], html=row.get("html_body"))
+            mail.send(msg)
+        return True
+    except Exception as exc:
+        app.logger.warning(f"Failed to send email to {row['recipient']}: {exc}")
+        return False
+
+
+def _process_email_queue() -> None:
+    """Process one batch of pending email notifications."""
+    try:
+        conn = get_db_connection()
         try:
-            with app.app_context():
-                mail.send(msg)
-            outcome["ok"] = True
-        except Exception as exc:  # noqa: BLE001 - reported to caller
-            outcome["ok"] = False
-            outcome["error"] = exc
+            cur = conn.cursor()
+            now_sql = "NOW()" if is_using_postgresql() else "CURRENT_TIMESTAMP"
+            if is_using_postgresql():
+                cur.execute(f"""
+                    SELECT id, recipient, subject, body, html_body, retry_count, max_retries
+                    FROM email_notifications
+                    WHERE status = 'pending' AND next_retry_at <= {now_sql}
+                    ORDER BY created_at ASC
+                    LIMIT 20
+                """)
+            else:
+                cur.execute(_translate_query(f"""
+                    SELECT id, recipient, subject, body, html_body, retry_count, max_retries
+                    FROM email_notifications
+                    WHERE status = 'pending' AND next_retry_at <= {now_sql}
+                    ORDER BY created_at ASC
+                    LIMIT 20
+                """))
+            rows = cur.fetchall()
+            # Extract column names BEFORE the loop: executing UPDATEs inside
+            # the loop sets cur.description to None, which would break column
+            # name extraction on subsequent iterations.
+            cols = [c[0] for c in cur.description]
+            for row in rows:
+                rec = dict(zip(cols, row))
+                email_id = rec["id"]
+                success = _send_one_email(conn, rec)
+                now_sql2 = "NOW()" if is_using_postgresql() else "CURRENT_TIMESTAMP"
+                if success:
+                    if is_using_postgresql():
+                        cur.execute(
+                            "UPDATE email_notifications SET status = 'sent', sent_at = NOW() WHERE id = %s",
+                            (email_id,),
+                        )
+                    else:
+                        cur.execute(_translate_query(
+                            "UPDATE email_notifications SET status = 'sent', sent_at = CURRENT_TIMESTAMP WHERE id = ?"
+                        ), (email_id,))
+                else:
+                    retry_count = int(rec.get("retry_count") or 0) + 1
+                    max_retries = int(rec.get("max_retries") or 3)
+                    if retry_count >= max_retries:
+                        if is_using_postgresql():
+                            cur.execute(
+                                "UPDATE email_notifications SET status = 'failed', error_message = %s, retry_count = %s WHERE id = %s",
+                                (f"Max retries ({max_retries}) exceeded", retry_count, email_id),
+                            )
+                        else:
+                            cur.execute(_translate_query(
+                                "UPDATE email_notifications SET status = 'failed', error_message = ?, retry_count = ? WHERE id = ?"
+                            ), (f"Max retries ({max_retries}) exceeded", retry_count, email_id))
+                        app.logger.warning(f"Email {email_id} failed after {max_retries} retries")
+                    else:
+                        backoff = min(60, 2 ** retry_count)
+                        if is_using_postgresql():
+                            retry_sql = f"{now_sql} + interval '{backoff} seconds'"
+                        elif is_using_mariadb() or is_using_mariadb_pymysql():
+                            retry_sql = f"DATE_ADD({now_sql}, INTERVAL {backoff} SECOND)"
+                        else:
+                            # SQLite
+                            retry_sql = f"datetime({now_sql}, '+{backoff} seconds')"
+                        if is_using_postgresql():
+                            cur.execute(
+                                "UPDATE email_notifications SET status = 'pending', retry_count = %s, error_message = %s, next_retry_at = {retry_sql} WHERE id = %s".format(retry_sql=retry_sql),
+                                (retry_count, "SMTP send attempt failed", email_id),
+                            )
+                        else:
+                            cur.execute(_translate_query(
+                                "UPDATE email_notifications SET status = 'pending', retry_count = ?, error_message = ?, next_retry_at = ? WHERE id = ?"
+                            ), (retry_count, "SMTP send attempt failed", retry_sql, email_id))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            _release_db_connection(conn)
+    except Exception:
+        app.logger.exception("Email worker queue processing failed")
 
-    worker = threading.Thread(target=_send, daemon=True)
-    worker.start()
-    worker.join(timeout)
-    if worker.is_alive():
-        app.logger.warning(f"Email send timed out after {timeout}s for {to}")
-        return False, f"SMTP timeout after {int(timeout)}s"
-    if outcome.get("ok"):
-        return True, None
-    err = outcome.get("error")
-    app.logger.warning(f"Failed to send email to {to}: {err}")
-    return False, str(err) if err is not None else "Unknown email error"
+
+def _email_worker_loop() -> None:
+    """Background worker loop: process pending emails every 10 seconds."""
+    while not _email_worker_stop.is_set():
+        _email_worker_stop.wait(10.0)
+        _process_email_queue()
+
+
+def start_email_worker() -> None:
+    """Start the background email worker thread (idempotent)."""
+    ensure_email_system()
+    global _email_worker_thread
+    if _email_worker_thread is None or not _email_worker_thread.is_alive():
+        _email_worker_stop.clear()
+        _email_worker_thread = threading.Thread(target=_email_worker_loop, daemon=True, name="nisanho-email-worker")
+        _email_worker_thread.start()
+
+
+def stop_email_worker() -> None:
+    """Stop the background email worker thread."""
+    _email_worker_stop.set()
+    if _email_worker_thread is not None:
+        _email_worker_thread.join(timeout=5.0)
 
 
 def _update_contact_reply_email_status(reply_id, sent, error):
@@ -2341,12 +2709,23 @@ def admin_logout():
 @app.route("/admin")
 @login_required
 def admin_dashboard():
+    row = fetch_one(
+        """
+        SELECT
+            COUNT(*) AS total,
+            SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending,
+            SUM(CASE WHEN status = 'approved' THEN 1 ELSE 0 END) AS approved,
+            SUM(CASE WHEN status = 'rejected' THEN 1 ELSE 0 END) AS rejected
+        FROM dbo.orders
+        """
+    )
+    customers = fetch_one("SELECT COUNT(*) AS c FROM dbo.customers")["c"]
     stats = {
-        "total": fetch_one("SELECT COUNT(*) AS c FROM dbo.orders")["c"],
-        "pending": fetch_one("SELECT COUNT(*) AS c FROM dbo.orders WHERE status = 'pending'")["c"],
-        "approved": fetch_one("SELECT COUNT(*) AS c FROM dbo.orders WHERE status = 'approved'")["c"],
-        "rejected": fetch_one("SELECT COUNT(*) AS c FROM dbo.orders WHERE status = 'rejected'")["c"],
-        "customers": fetch_one("SELECT COUNT(*) AS c FROM dbo.customers")["c"],
+        "total": row["total"] if row else 0,
+        "pending": row["pending"] if row else 0,
+        "approved": row["approved"] if row else 0,
+        "rejected": row["rejected"] if row else 0,
+        "customers": customers,
     }
     recent_orders = fetch_all(
         """
@@ -3037,12 +3416,30 @@ def _chat_request_timing(response):
         return response
     elapsed_ms = round((time.monotonic() - start) * 1000)
     if request.path.startswith("/api/chat/"):
-        # DB checkouts/physical connections are per-thread; report elapsed so
-        # Render logs show real production chat latency.
         app.logger.info(
             "CHAT TIMING %s %s status=%s total_ms=%s",
             request.method, request.path, response.status_code, elapsed_ms,
         )
+    return response
+
+
+# ----------------------------------------------------------------------
+# Static asset caching: cache CSS, JS, images, and favicon aggressively
+# since they are versioned via filename/query and change rarely.
+# ----------------------------------------------------------------------
+_STATIC_EXTENSIONS = (".css", ".js", ".jpg", ".jpeg", ".png", ".svg", ".ico", ".woff", ".woff2", ".ttf", ".eot")
+
+
+@app.after_request
+def _static_cache_headers(response):
+    try:
+        path = request.path or ""
+        if path.startswith("/static/") or any(path.endswith(ext) for ext in _STATIC_EXTENSIONS):
+            # Immutable assets: versioned filename/query means content never changes.
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+            response.headers.pop("Expires", None)
+    except Exception:
+        pass
     return response
 
 
@@ -3376,19 +3773,19 @@ def save_chat_message(conversation_id: int, sender_role: str, sender_id, sender_
                     (conversation_id, sender_role, sender_id, sender_name, body),
                 )
                 msg_id = cur.lastrowid
-                cur.execute(
-                    _translate_query(
-                        "SELECT id, conversation_id, sender_role, sender_id, sender_name, body, is_read, read_at, created_at FROM dbo.chat_messages WHERE id=?"
-                    ),
-                    (msg_id,),
-                )
-                row = cur.fetchone()
-                if row:
-                    if isinstance(row, dict):
-                        msg = row
-                    else:
-                        cols = [c[0] for c in cur.description]
-                        msg = dict(zip(cols, row))
+                # Construct the message dict directly to avoid a separate
+                # SELECT row fetch (saves one query per insert on SQLite/MariaDB).
+                msg = {
+                    "id": msg_id,
+                    "conversation_id": conversation_id,
+                    "sender_role": sender_role,
+                    "sender_id": sender_id,
+                    "sender_name": sender_name,
+                    "body": body,
+                    "is_read": False,
+                    "read_at": None,
+                    "created_at": datetime.utcnow().isoformat(),
+                }
             cur.execute(
                 _translate_query(
                     "UPDATE dbo.conversations SET updated_at=GETDATE(), last_message_at=GETDATE() WHERE id=?"
@@ -4061,6 +4458,9 @@ def main():
         init_admin_notifications_table()
     except Exception:
         app.logger.exception("Admin notifications table init skipped")
+    # Start the durable email notification worker (retry queue).
+    # SMTP failures never block chat messaging; failed emails are retried.
+    start_email_worker()
     if len(sys.argv) > 1 and sys.argv[1] == "create-admin":
         email = sys.argv[2] if len(sys.argv) > 2 else input("Administrator email: ")
         try:
