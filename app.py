@@ -4042,6 +4042,104 @@ def api_customer_chat_unread():
 
 
 # ----------------------------------------------------------------------
+# Customer Messages (Conversation Inbox) API
+# ----------------------------------------------------------------------
+@app.route('/customer/messages')
+@customer_required
+def customer_messages():
+    customer_id = session['customer_id']
+    conv = get_or_create_conversation_for_customer(customer_id)
+    messages = list_messages(conv['id'])
+    mark_messages_read(conv['id'], 'customer')
+    return render_template('customer/messages.html', conversation=conv, messages=messages)
+
+
+@app.route('/api/customer/conversations', methods=['GET'])
+@customer_required
+def api_customer_conversations():
+    customer_id = session['customer_id']
+    convs = fetch_all(
+        _translate_query(
+            """
+            SELECT c.id, c.customer_id, c.created_at, c.updated_at, c.last_message_at,
+                   (SELECT COUNT(1) FROM dbo.chat_messages m WHERE m.conversation_id=c.id AND m.sender_role='admin' AND m.is_read=0) AS unread_count,
+                   (SELECT m.body FROM dbo.chat_messages m WHERE m.conversation_id=c.id ORDER BY m.created_at DESC, m.id DESC LIMIT 1) AS last_body,
+                   (SELECT m.created_at FROM dbo.chat_messages m WHERE m.conversation_id=c.id ORDER BY m.created_at DESC, m.id DESC LIMIT 1) AS last_message_at,
+                   (SELECT m.sender_role FROM dbo.chat_messages m WHERE m.conversation_id=c.id ORDER BY m.created_at DESC, m.id DESC LIMIT 1) AS last_sender_role,
+                   (SELECT m.sender_name FROM dbo.chat_messages m WHERE m.conversation_id=c.id ORDER BY m.created_at DESC, m.id DESC LIMIT 1) AS last_sender_name
+            FROM dbo.conversations c
+            WHERE c.customer_id = ?
+            ORDER BY c.last_message_at DESC NULLS LAST, c.updated_at DESC, c.id DESC
+            """
+        ),
+        (customer_id,),
+    )
+    return jsonify({'ok': True, 'conversations': convs or []})
+
+
+@app.route('/api/customer/conversations/<int:conv_id>/messages', methods=['GET', 'POST'])
+@customer_required
+def api_customer_conversation_messages(conv_id):
+    customer_id = session['customer_id']
+    # Verify ownership: conversation must belong to this customer
+    conv = fetch_one(
+        _translate_query(
+            """
+            SELECT c.id, c.customer_id FROM dbo.conversations c WHERE c.id = ? AND c.customer_id = ?
+            """
+        ),
+        (conv_id, customer_id),
+    )
+    if not conv:
+        return jsonify({'ok': False, 'error': 'Conversation not found or access denied.'}), 404
+
+    if request.method == 'GET':
+        msgs = list_messages(conv_id)
+        mark_messages_read(conv_id, 'customer')
+        return jsonify({'ok': True, 'conversation_id': conv_id, 'messages': [serialize_message(m) for m in msgs]})
+
+    # POST: send a reply
+    data = request.get_json(silent=True) or {}
+    if not data and request.form:
+        data = request.form.to_dict()
+    body = (data.get('body') or '').strip()
+    if not body:
+        if request.is_json:
+            return jsonify({'ok': False, 'error': 'Message cannot be empty.'}), 400
+        flash('Message cannot be empty.', 'error')
+        return redirect(url_for('customer_messages'))
+
+    cust = fetch_one('SELECT full_name FROM dbo.customers WHERE id=?', (customer_id,))
+    msg = save_chat_message(conv_id, 'customer', customer_id, (cust or {}).get('full_name') or session.get('customer_email'), body)
+    payload = {'conversation_id': conv_id, 'message': serialize_message(msg)}
+    socketio.emit('chat_message', payload, to='admins')
+    socketio.emit('chat_message', payload, to=f"customer_{customer_id}")
+    # Create notifications for all admins
+    try:
+        if is_using_postgresql():
+            admins = fetch_all("SELECT id FROM admin_users WHERE is_active = TRUE")
+        else:
+            admins = fetch_all("SELECT id FROM dbo.admin_users WHERE is_active = 1")
+        customer_name = (cust or {}).get('full_name') or session.get('customer_email') or 'Customer'
+        notif_content = f"New message from {customer_name}"
+        create_admin_notifications_bulk([a['id'] for a in admins], customer_id, msg['id'], notif_content)
+        socketio.emit('admin_notification', {
+            'type': 'new_message',
+            'customer_id': customer_id,
+            'customer_name': customer_name,
+            'message_id': msg['id'],
+            'conversation_id': conv_id,
+            'content': notif_content,
+        }, to='admins')
+    except Exception:
+        app.logger.exception("Failed to create admin notifications for new customer message")
+    if not request.is_json:
+        flash('Message sent.', 'success')
+        return redirect(url_for('customer_messages'))
+    return jsonify({'ok': True, 'conversation_id': conv_id, 'message': serialize_message(msg)})
+
+
+# ----------------------------------------------------------------------
 # Admin notifications API
 # ----------------------------------------------------------------------
 @app.route('/api/admin/notifications', methods=['GET'])

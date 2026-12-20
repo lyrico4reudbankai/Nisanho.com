@@ -1,0 +1,308 @@
+{% extends "shared/base.html" %}
+{% block title %}Messages - Nisanho Logistics{% endblock %}
+{% block body %}
+<div class="min-h-screen">
+  <header class="sticky top-0 z-20 px-4 sm:px-6 lg:px-8 py-4 border-b border-orange-500/20 bg-[#050814]/70 backdrop-blur-xl">
+    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+      <div class="flex items-center gap-3">
+        <img src="{{ url_for('static', filename='images/nisanho-logo.jpg') }}" alt="Nisanho Logistics logo" class="w-10 h-10 rounded-full object-cover border border-orange-500/30 bg-white" />
+        <div>
+          <h1 class="text-xl font-heading font-extrabold text-orange-50">Customer Messages</h1>
+          <p class="text-sm text-slate-400">Your conversations with Nisanho support</p>
+        </div>
+      </div>
+      <div class="flex items-center gap-2">
+        <a href="{{ url_for('customer_dashboard') }}" class="btn-outline-cyan px-3 py-2 rounded-lg text-sm"><i class="fa-solid fa-arrow-left mr-2"></i>Dashboard</a>
+        <div class="ml-4 relative">
+          <button id="customer-notification-bell" class="p-2 rounded-lg hover:bg-slate-700/50 text-slate-400 hover:text-slate-100 transition-colors" aria-label="Notifications">
+            <i class="fa-solid fa-bell text-lg"></i>
+            <span id="customer-notification-badge" class="absolute top-1 right-1 inline-flex items-center justify-center min-w-[1.25rem] h-5 px-1.5 rounded-full bg-orange-500 text-white text-[10px] font-bold hidden">0</span>
+          </button>
+          <div id="customer-notification-dropdown" class="hidden absolute right-0 mt-2 w-80 bg-[#000A3C] border border-orange/30 rounded-lg shadow-2xl z-50 divide-y divide-slate-700/40">
+            <div class="px-4 py-3 border-b border-slate-700/40">
+              <div class="flex items-center justify-between">
+                <h3 class="text-sm font-semibold text-slate-100">Notifications</h3>
+                <button id="customer-mark-all-read" class="text-xs text-cyan-400 hover:text-cyan-300">Mark all read</button>
+              </div>
+            </div>
+            <div id="customer-notification-list" class="max-h-96 overflow-y-auto py-2">
+              <div class="px-4 py-4 text-center text-sm text-slate-500">No notifications</div>
+            </div>
+          </div>
+        </div>
+        <form method="POST" action="{{ url_for('customer_logout') }}" class="inline">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <button type="submit" class="btn-outline-cyan px-3 py-2 rounded-lg text-sm"><i class="fa-solid fa-right-from-bracket mr-2"></i>Logout</button>
+        </form>
+      </div>
+    </div>
+  </header>
+
+  <div class="px-4 sm:px-6 lg:px-8 py-6">
+    <!-- Tab Navigation -->
+    <div class="card max-w-4xl mx-auto mb-6">
+      <div class="card-body">
+        <div class="flex gap-1" role="tablist">
+          <button id="tab-messages" role="tab" aria-selected="true" id="messages-tab-button" class="flex-1 py-3 px-4 text-sm font-semibold text-cyan-400 bg-cyan-500/10 border-b-2 border-cyan-400 rounded-t-lg hover:bg-cyan-500/20 transition-colors" onclick="switchTab('messages')">
+            <i class="fa-solid fa-inbox mr-2"></i>Messages
+            <span id="messages-unread-badge" class="hidden ml-2 inline-flex items-center justify-center min-w-[1.25rem] h-5 px-1.5 rounded-full bg-orange-500 text-white text-[10px] font-bold">0</span>
+          </button>
+          <button id="tab-live-chat" role="tab" aria-selected="false" class="flex-1 py-3 px-4 text-sm font-semibold text-slate-400 bg-transparent border-b-2 border-transparent rounded-t-lg hover:bg-slate-800/30 hover:text-slate-200 transition-colors" onclick="switchTab('live-chat')">
+            <i class="fa-solid fa-headset mr-2"></i>Live Chat
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Messages Tab Content -->
+    <div id="messages-tab-panel" class="max-w-4xl mx-auto" style="display: block;">
+      <!-- Conversation List (Inbox) -->
+      <div class="card mb-6">
+        <div class="card-header"><div class="section-title"><i class="fa-solid fa-comments text-cyan-300 mr-2"></i>Your Conversations</div></div>
+        <div class="card-body">
+          <div id="messages-conversation-list">
+            {% if conversation %}
+            <div class="conversation-item p-4 border border-slate-700/30 rounded-lg bg-[#050814]/40 hover:bg-slate-800/30 cursor-pointer transition-colors mb-3 group" id="conversation-{{ conversation.id }}" onclick="openConversation({{ conversation.id }})">
+              <div class="flex justify-between items-start">
+                <div>
+                  <div class="flex items-center gap-2 mb-1">
+                    <span class="text-sm font-semibold text-slate-100">Support Conversation</span>
+                    <span id="conv-unread-{{ conversation.id }}" class="inline-flex items-center justify-center min-w-[1.25rem] h-5 px-1.5 rounded-full bg-orange-500 text-white text-[10px] font-bold {{ 'hidden' if (conversation.unread_count or 0) == 0 else 'inline-flex' }}">{{ conversation.unread_count or 0 }}</span>
+                  </div>
+                  <div class="text-sm text-slate-400 mb-2">{{ conversation.last_body or 'No messages yet' }}</div>
+                  <div class="text-xs text-slate-500">{{ conversation.last_message_at or conversation.updated_at or conversation.created_at }}</div>
+                </div>
+                <div class="text-right">
+                  <div class="text-xs font-medium text-cyan-400">Open</div>
+                </div>
+              </div>
+            </div>
+            {% else %}
+            <div class="empty-state py-8 text-center">
+              <i class="fa-solid fa-inbox text-slate-600 text-2xl mb-3"></i>
+              <p class="text-slate-400 text-sm">No conversations yet. Start a new conversation from Live Chat.</p>
+            </div>
+            {% endif %}
+          </div>
+        </div>
+      </div>
+
+      <!-- Message History View -->
+      <div id="messages-history-view" class="hidden mt-6">
+        <div class="flex justify-between items-center mb-4">
+          <button onclick="backToConversationList()" class="btn-outline-cyan px-3 py-2 rounded-lg text-sm flex items-center gap-2"><i class="fa-solid fa-arrow-left"></i> Back to Inbox</button>
+          <div class="text-sm font-semibold text-slate-100">Conversation History</div>
+        </div>
+        <div class="card">
+          <div class="card-body">
+            <div id="messages-history-container" class="flex-1 overflow-y-auto space-y-3 pr-1 h-[60vh]" data-conversation-id="{{ conversation.id if conversation else 0 }}">
+              {% for m in messages %}
+              <div class="flex {{ 'justify-end' if m.sender_role=='customer' else 'justify-start' }}" data-message-id="{{ m.id }}">
+                <div class="max-w-[80%] rounded-xl px-4 py-2 border {{ 'bg-cyan-600/20 border-cyan-400/30 text-cyan-50' if m.sender_role=='customer' else 'bg-slate-800/60 border-slate-600/40 text-slate-100' }}">
+                  <div class="text-[11px] uppercase tracking-wide opacity-70 mb-1">{{ 'You' if m.sender_role=='customer' else 'Nisanho Admin' }}</div>
+                  <div class="whitespace-pre-wrap break-words text-sm">{{ m.body }}</div>
+                  <div class="text-[10px] opacity-60 mt-1">{{ m.created_at|datetimeformat }}</div>
+                </div>
+              </div>
+              {% else %}
+              <div class="empty-state" id="messages-history-empty">No messages yet. Start a new conversation from Live Chat.</div>
+              {% endfor %}
+            </div>
+            <!-- Reply Form -->
+            <form id="messages-reply-form" class="mt-3 flex gap-2 items-end border-t border-slate-700/40 pt-3" action="/api/customer/conversations/{{ conversation.id if conversation else 0 }}/messages" method="POST">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+              <input type="hidden" name="conversation_id" value="{{ conversation.id if conversation else 0 }}">
+              <textarea id="messages-reply-input" class="input-field min-h-[44px] max-h-32" rows="2" placeholder="Type your reply..." required></textarea>
+              <button type="submit" class="btn-cyan px-4 py-2.5 rounded-lg font-semibold h-[44px]"><i class="fa-solid fa-paper-plane"></i></button>
+            </form>
+            <div id="messages-send-status" class="mt-2 text-xs"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Live Chat Tab Content -->
+    <div id="live-chat-tab-panel" class="max-w-4xl mx-auto hidden">
+      <div class="card">
+        <div class="card-header"><div class="section-title"><i class="fa-solid fa-headset text-cyan-300 mr-2"></i>Live Chat with Admin</div></div>
+        <div class="card-body flex flex-col h-[70vh]">
+          <div id="live-chat-messages" class="flex-1 overflow-y-auto space-y-3 pr-1" data-conversation-id="{{ conversation.id if conversation else 0 }}">
+            {% for m in messages %}
+            <div class="flex {{ 'justify-end' if m.sender_role=='customer' else 'justify-start' }}" data-message-id="{{ m.id }}">
+              <div class="max-w-[80%] rounded-xl px-4 py-2 border {{ 'bg-cyan-600/20 border-cyan-400/30 text-cyan-50' if m.sender_role=='customer' else 'bg-slate-800/60 border-slate-600/40 text-slate-100' }}">
+                <div class="text-[11px] uppercase tracking-wide opacity-70 mb-1">{{ 'You' if m.sender_role=='customer' else 'Nisanho Admin' }}</div>
+                <div class="whitespace-pre-wrap break-words text-sm">{{ m.body }}</div>
+                <div class="text-[10px] opacity-60 mt-1">{{ m.created_at|datetimeformat }}</div>
+              </div>
+            </div>
+            {% else %}
+            <div class="empty-state" id="live-chat-empty">No messages yet. Send a message to start the conversation.</div>
+            {% endfor %}
+          </div>
+          <form id="live-chat-form" class="mt-3 flex gap-2 items-end border-t border-slate-700/40 pt-3" data-conversation-id="{{ conversation.id if conversation else 0 }}" action="/api/chat/customer/messages" method="POST">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <textarea id="live-chat-input" class="input-field min-h-[44px] max-h-32" rows="2" placeholder="Type your message..." required></textarea>
+            <button type="submit" class="btn-cyan px-4 py-2.5 rounded-lg font-semibold h-[44px]"><i class="fa-solid fa-paper-plane"></i></button>
+          </form>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+function switchTab(tabName) {
+  const messagesTab = document.getElementById('tab-messages');
+  const liveChatTab = document.getElementById('tab-live-chat');
+  const messagesPanel = document.getElementById('messages-tab-panel');
+  const liveChatPanel = document.getElementById('live-chat-tab-panel');
+
+  if (tabName === 'messages') {
+    messagesTab.classList.remove('text-slate-400', 'bg-transparent', 'border-transparent');
+    messagesTab.classList.add('text-cyan-400', 'bg-cyan-500/10', 'border-b-2', 'border-cyan-400');
+    messagesTab.setAttribute('aria-selected', 'true');
+    liveChatTab.classList.remove('text-cyan-400', 'bg-cyan-500/10', 'border-b-2', 'border-cyan-400');
+    liveChatTab.classList.add('text-slate-400', 'bg-transparent', 'border-transparent');
+    liveChatTab.setAttribute('aria-selected', 'false');
+    messagesPanel.style.display = 'block';
+    liveChatPanel.style.display = 'none';
+  } else {
+    liveChatTab.classList.remove('text-slate-400', 'bg-transparent', 'border-transparent');
+    liveChatTab.classList.add('text-cyan-400', 'bg-cyan-500/10', 'border-b-2', 'border-cyan-400');
+    liveChatTab.setAttribute('aria-selected', 'true');
+    messagesTab.classList.remove('text-cyan-400', 'bg-cyan-500/10', 'border-b-2', 'border-cyan-400');
+    messagesTab.classList.add('text-slate-400', 'bg-transparent', 'border-transparent');
+    messagesTab.setAttribute('aria-selected', 'false');
+    messagesPanel.style.display = 'none';
+    liveChatPanel.style.display = 'block';
+  }
+}
+
+function openConversation(convId) {
+  // Load conversation messages via API
+  fetch('/api/customer/conversations/' + convId + '/messages', {
+    headers: { 'Accept': 'application/json' }
+  })
+  .then(r => r.json())
+  .then(d => {
+    if (d && d.ok) {
+      // Switch to messages tab and show history
+      const messagesPanel = document.getElementById('messages-tab-panel');
+      const historyView = document.getElementById('messages-history-view');
+      const listView = document.getElementById('messages-conversation-list');
+
+      listView.style.display = 'none';
+      historyView.classList.remove('hidden');
+
+      const container = document.getElementById('messages-history-container');
+      container.innerHTML = '';
+      container.setAttribute('data-conversation-id', convId);
+
+      if (d.messages && d.messages.length) {
+        d.messages.forEach(m => {
+          const div = document.createElement('div');
+          const mine = m.sender_role === 'customer';
+          const who = mine ? 'You' : 'Nisanho Admin';
+          const cls = mine ? 'justify-end' : 'justify-start';
+          const bg = mine ? 'bg-cyan-600/20 border-cyan-400/30 text-cyan-50' : 'bg-slate-800/60 border-slate-600/40 text-slate-100';
+          div.className = 'flex ' + cls;
+          div.dataset.messageId = m.id;
+          div.innerHTML = '<div class="max-w-[80%] rounded-xl px-4 py-2 border ' + bg + '">' +
+            '<div class="text-[11px] uppercase tracking-wide opacity-70 mb-1">' + who + '</div>' +
+            '<div class="whitespace-pre-wrap break-words text-sm">' + (m.body || '') + '</div>' +
+            '<div class="text-[10px] opacity-60 mt-1">' + (m.created_at || '') + '</div>' +
+            '</div>';
+          container.appendChild(div);
+        });
+        container.scrollTop = container.scrollHeight;
+      } else {
+        container.innerHTML = '<div class="empty-state">No messages yet.</div>';
+      }
+
+      // Update reply form action
+      const form = document.getElementById('messages-reply-form');
+      if (form) form.action = '/api/customer/conversations/' + convId + '/messages';
+      const input = document.getElementById('messages-reply-input');
+      if (input) input.focus();
+    }
+  })
+  .catch(() => {});
+}
+
+function backToConversationList() {
+  document.getElementById('messages-conversation-list').style.display = 'block';
+  document.getElementById('messages-history-view').classList.add('hidden');
+}
+
+// Wire up messages reply form (AJAX + form fallback)
+(function() {
+  const form = document.getElementById('messages-reply-form');
+  const input = document.getElementById('messages-reply-input');
+  const statusEl = document.getElementById('messages-send-status');
+  const submitBtn = form ? form.querySelector('button[type="submit"]') : null;
+  const meta = document.querySelector('meta[name="csrf-token"]');
+  const csrf = meta ? meta.content : '';
+  let sending = false;
+
+  if (!form || !input) return;
+
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey && !sending) {
+      e.preventDefault();
+      form.requestSubmit ? form.requestSubmit() : form.dispatchEvent(new Event('submit', { cancelable: true }));
+    }
+  });
+
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (sending) return;
+    const body = (input.value || '').trim();
+    if (!body) return;
+    const url = form.action;
+    sending = true;
+    form.setAttribute('data-sending', 'true');
+    if (submitBtn) { submitBtn.disabled = true; submitBtn.innerHTML = '<i class="fa-solid fa-paper-plane mr-2"></i>Sending…'; }
+    statusEl.textContent = '';
+    statusEl.className = 'mt-2 text-xs';
+    try {
+      const r = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf, 'Accept': 'application/json' },
+        body: JSON.stringify({ body })
+      });
+      const d = await r.json();
+      if (d && d.ok && d.message) {
+        input.value = '';
+        statusEl.textContent = 'Message sent.';
+        statusEl.className = 'mt-2 text-xs text-emerald-400';
+        // Append to history if visible
+        const container = document.getElementById('messages-history-container');
+        if (container && !container.classList.contains('hidden')) {
+          const div = document.createElement('div');
+          div.className = 'flex justify-end';
+          div.dataset.messageId = d.message.id;
+          div.innerHTML = '<div class="max-w-[80%] rounded-xl px-4 py-2 border bg-cyan-600/20 border-cyan-400/30 text-cyan-50">' +
+            '<div class="text-[11px] uppercase tracking-wide opacity-70 mb-1">You</div>' +
+            '<div class="whitespace-pre-wrap break-words text-sm">' + (d.message.body || '') + '</div>' +
+            '<div class="text-[10px] opacity-60 mt-1">' + (d.message.created_at || '') + '</div>' +
+            '</div>';
+          container.appendChild(div);
+          container.scrollTop = container.scrollHeight;
+        }
+      } else {
+        statusEl.textContent = (d && d.error) || 'Failed to send message.';
+        statusEl.className = 'mt-2 text-xs text-rose-400';
+      }
+    } catch (err) {
+      statusEl.textContent = 'Failed to send message. Check your connection.';
+      statusEl.className = 'mt-2 text-xs text-rose-400';
+    } finally {
+      sending = false;
+      form.removeAttribute('data-sending');
+      if (submitBtn) { submitBtn.disabled = false; submitBtn.innerHTML = '<i class="fa-solid fa-paper-plane"></i>'; }
+      input.focus();
+    }
+  });
+})();
+</script>
+{% endblock %}

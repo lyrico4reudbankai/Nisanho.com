@@ -693,6 +693,14 @@ function initNisanhoRealtime() {
       if (isCustomer && msg.sender_role === 'admin') toast('New message from Nisanho admin', 'info');
     }
     refreshUnread();
+    // If on the Messages tab page, refresh the conversation list so the
+    // inbox shows the latest message and uncount without a page refresh.
+    if (isCustomer) {
+      const messagesPanel = document.getElementById('messages-tab-panel');
+      if (messagesPanel && messagesPanel.style.display !== 'none') {
+        loadCustomerConversations();
+      }
+    }
   });
 
   socket.on('admin_notification', (data) => {
@@ -783,8 +791,132 @@ function initNisanhoRealtime() {
     });
   }
 
-  wireForm('admin-chat-form', 'admin-chat-input', (form) => '/api/chat/admin/conversations/' + form.dataset.conversationId + '/messages');
-  wireForm('customer-chat-form', 'customer-chat-input', () => '/api/chat/customer/messages');
+wireForm('admin-chat-form', 'admin-chat-input', (form) => '/api/chat/admin/conversations/' + form.dataset.conversationId + '/messages');
+wireForm('customer-chat-form', 'customer-chat-input', () => '/api/chat/customer/messages');
+
+// Exposed tab switching for customer Messages / Live Chat pages.
+window.switchTab = function(tabName) {
+  const messagesTab = document.getElementById('tab-messages');
+  const liveChatTab = document.getElementById('tab-live-chat');
+  const messagesPanel = document.getElementById('messages-tab-panel');
+  const liveChatPanel = document.getElementById('live-chat-tab-panel');
+
+  if (!messagesTab || !liveChatTab || !messagesPanel || !liveChatPanel) return;
+
+  if (tabName === 'messages') {
+    messagesTab.classList.remove('text-slate-400', 'bg-transparent', 'border-transparent');
+    messagesTab.classList.add('text-cyan-400', 'bg-cyan-500/10', 'border-b-2', 'border-cyan-400');
+    messagesTab.setAttribute('aria-selected', 'true');
+    liveChatTab.classList.remove('text-cyan-400', 'bg-cyan-500/10', 'border-b-2', 'border-cyan-400');
+    liveChatTab.classList.add('text-slate-400', 'bg-transparent', 'border-transparent');
+    liveChatTab.setAttribute('aria-selected', 'false');
+    messagesPanel.style.display = 'block';
+    liveChatPanel.style.display = 'none';
+    // Refresh unread count and conversation list when entering Messages tab.
+    refreshUnread();
+    loadCustomerConversations();
+  } else {
+    liveChatTab.classList.remove('text-slate-400', 'bg-transparent', 'border-transparent');
+    liveChatTab.classList.add('text-cyan-400', 'bg-cyan-500/10', 'border-b-2', 'border-cyan-400');
+    liveChatTab.setAttribute('aria-selected', 'true');
+    messagesTab.classList.remove('text-cyan-400', 'bg-cyan-500/10', 'border-b-2', 'border-cyan-400');
+    messagesTab.classList.add('text-slate-400', 'bg-transparent', 'border-transparent');
+    messagesTab.setAttribute('aria-selected', 'false');
+    messagesPanel.style.display = 'none';
+    liveChatPanel.style.display = 'block';
+  }
+};
+
+// Load conversation list for Messages tab (inbox view).
+async function loadCustomerConversations() {
+  try {
+    const r = await fetch('/api/customer/conversations', { headers: { 'Accept': 'application/json' } });
+    const d = await r.json();
+    if (!d || !d.ok) return;
+    renderCustomerConversations(d.conversations || []);
+  } catch (e) {}
+}
+
+function renderCustomerConversations(conversations) {
+  const list = document.getElementById('messages-conversation-list');
+  if (!list) return;
+  if (!conversations || conversations.length === 0) {
+    list.innerHTML = '<div class="empty-state py-8 text-center"><i class="fa-solid fa-inbox text-slate-600 text-2xl mb-3"></i><p class="text-slate-400 text-sm">No conversations yet. Start a new conversation from Live Chat.</p></div>';
+    return;
+  }
+  list.innerHTML = conversations.map(c => {
+    const unread = c.unread_count || 0;
+    const lastBody = c.last_body || 'No messages yet';
+    const lastAt = c.last_message_at || c.updated_at || c.created_at || '';
+    const lastSender = c.last_sender_role === 'admin' ? 'Nisanho Admin' : 'You';
+    return `
+      <div class="conversation-item p-4 border border-slate-700/30 rounded-lg bg-[#050814]/40 hover:bg-slate-800/30 cursor-pointer transition-colors mb-3 group" onclick="openCustomerConversation(${c.id})">
+        <div class="flex justify-between items-start">
+          <div>
+            <div class="flex items-center gap-2 mb-1">
+              <span class="text-sm font-semibold text-slate-100">Support Conversation</span>
+              <span id="conv-unread-${c.id}" class="inline-flex items-center justify-center min-w-[1.25rem] h-5 px-1.5 rounded-full bg-orange-500 text-white text-[10px] font-bold ${unread == 0 ? 'hidden' : 'inline-flex'}">${unread}</span>
+            </div>
+            <div class="text-sm text-slate-400 mb-2">${escapeHtml(lastBody)}</div>
+            <div class="flex items-center gap-1 text-xs text-slate-500">
+              <span class="font-medium text-slate-300">${escapeHtml(lastSender)}</span>
+              <span>${escapeHtml(String(lastAt))}</span>
+            </div>
+          </div>
+          <div class="text-right">
+            <div class="text-xs font-medium text-cyan-400">Open</div>
+          </div>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+window.openCustomerConversation = function(convId) {
+  // Navigate to Messages page with conversation opened via API then show history view.
+  fetch('/api/customer/conversations/' + convId + '/messages', {
+    headers: { 'Accept': 'application/json' }
+  })
+  .then(r => r.json())
+  .then(d => {
+    if (d && d.ok) {
+      const listView = document.getElementById('messages-conversation-list');
+      const historyView = document.getElementById('messages-history-view');
+      const container = document.getElementById('messages-history-container');
+      if (listView) listView.style.display = 'none';
+      if (historyView) historyView.classList.remove('hidden');
+      if (container) {
+        container.innerHTML = '';
+        container.setAttribute('data-conversation-id', convId);
+        if (d.messages && d.messages.length) {
+          d.messages.forEach(m => {
+            const div = document.createElement('div');
+            const mine = m.sender_role === 'customer';
+            const who = mine ? 'You' : 'Nisanho Admin';
+            const cls = mine ? 'justify-end' : 'justify-start';
+            const bg = mine ? 'bg-cyan-600/20 border-cyan-400/30 text-cyan-50' : 'bg-slate-800/60 border-slate-600/40 text-slate-100';
+            div.className = 'flex ' + cls;
+            div.dataset.messageId = m.id;
+            div.innerHTML = '<div class="max-w-[80%] rounded-xl px-4 py-2 border ' + bg + '">' +
+              '<div class="text-[11px] uppercase tracking-wide opacity-70 mb-1">' + escapeHtml(who) + '</div>' +
+              '<div class="whitespace-pre-wrap break-words text-sm">' + escapeHtml(m.body || '') + '</div>' +
+              '<div class="text-[10px] opacity-60 mt-1">' + escapeHtml(m.created_at || '') + '</div>' +
+              '</div>';
+            container.appendChild(div);
+          });
+          container.scrollTop = container.scrollHeight;
+        } else {
+          container.innerHTML = '<div class="empty-state">No messages yet.</div>';
+        }
+      }
+      const form = document.getElementById('messages-reply-form');
+      if (form) form.action = '/api/customer/conversations/' + convId + '/messages';
+      const input = document.getElementById('messages-reply-input');
+      if (input) input.focus();
+    }
+  })
+  .catch(() => {});
+};
 
   let pollTick = 0;
   async function pollFallback() {
