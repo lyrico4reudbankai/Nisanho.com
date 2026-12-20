@@ -340,8 +340,20 @@ function initNisanhoRealtime() {
     return _socketOn(event, handler);
   };
 
-  function appendChatMessage(msg, mineRole) {
-    const box = document.getElementById('chat-messages');
+  function getActiveMessageBox() {
+    const history = document.getElementById('messages-history-container');
+    const historyView = document.getElementById('messages-history-view');
+    if (history && history.dataset.conversationId && Number(history.dataset.conversationId) > 0 &&
+        (!historyView || historyView.offsetParent !== null)) {
+      return history;
+    }
+    const chat = document.getElementById('chat-messages');
+    if (chat) return chat;
+    return document.getElementById('live-chat-messages');
+  }
+
+  function appendChatMessage(msg, mineRole, box) {
+    box = box || getActiveMessageBox();
     if (!box) return;
     const empty = document.getElementById('chat-empty');
     if (empty) empty.remove();
@@ -594,10 +606,33 @@ function initNisanhoRealtime() {
   let syncTimer = null;
 
   function getActiveConversationId() {
+    // On the customer Messages page, the history view is the active
+    // conversation when it is open (it may differ from the Live Chat
+    // conversation). Fall back to the classic chat/form elements, then the
+    // Live Chat form, and finally the reply form's action URL.
+    const history = document.getElementById('messages-history-container');
+    const historyView = document.getElementById('messages-history-view');
+    if (history && history.dataset.conversationId && Number(history.dataset.conversationId) > 0 &&
+        (!historyView || historyView.offsetParent !== null)) {
+      return Number(history.dataset.conversationId);
+    }
     const cbox = document.getElementById('chat-messages');
-    if (cbox && cbox.dataset.conversationId) return Number(cbox.dataset.conversationId);
-    const aform = document.getElementById('admin-chat-form');
-    if (aform && aform.dataset.conversationId) return Number(aform.dataset.conversationId);
+    if (cbox && cbox.dataset.conversationId && Number(cbox.dataset.conversationId) > 0) {
+      return Number(cbox.dataset.conversationId);
+    }
+    const live = document.getElementById('live-chat-messages');
+    if (live && live.dataset.conversationId && Number(live.dataset.conversationId) > 0) {
+      return Number(live.dataset.conversationId);
+    }
+    const aform = document.getElementById('admin-chat-form') || document.getElementById('live-chat-form');
+    if (aform && aform.dataset.conversationId && Number(aform.dataset.conversationId) > 0) {
+      return Number(aform.dataset.conversationId);
+    }
+    const replyForm = document.getElementById('messages-reply-form');
+    if (replyForm) {
+      const match = replyForm.action.match(/\/conversations\/(\d+)\/messages/);
+      if (match && Number(match[1]) > 0) return Number(match[1]);
+    }
     return null;
   }
 
@@ -616,8 +651,10 @@ function initNisanhoRealtime() {
         ? `/api/chat/admin/conversations/${convId}/messages?after=${lastMsgId}&mark=0`
         : `/api/chat/admin/conversations/${convId}/messages`;
     } else {
-      // customer history API has no incremental filter; use full sync
-      url = '/api/chat/customer/messages';
+      // Use the ownership-checked conversation endpoint so the customer syncs
+      // the active conversation (and never a different fallback conversation).
+      // It has no incremental filter; the client dedupes by message id.
+      url = `/api/customer/conversations/${convId}/messages`;
     }
     try {
       const r = await fetch(url, { headers: { 'Accept': 'application/json' } });
@@ -639,6 +676,7 @@ function initNisanhoRealtime() {
     syncTimer = setInterval(() => {
       syncChatHistory(true);
       refreshUnread();
+      if (isCustomer) loadCustomerConversations();
     }, 30000);
   }
 
@@ -677,13 +715,12 @@ function initNisanhoRealtime() {
     if (!payload || !payload.message) return;
     const msg = payload.message;
     if (isSeen('chat-msg-' + msg.id)) return;
-    const cbox = document.getElementById('chat-messages');
-    const convId = cbox && cbox.dataset.conversationId ? Number(cbox.dataset.conversationId) : (document.getElementById('admin-chat-form') ? Number(document.getElementById('admin-chat-form').dataset.conversationId) : null);
+    const convId = getActiveConversationId();
     if (convId && Number(payload.conversation_id) === convId) {
       appendChatMessage(msg, isAdmin ? 'admin' : 'customer');
       // mark read via API best-effort
       if (isAdmin) fetch('/api/chat/admin/conversations/' + convId + '/messages', { headers: { 'Accept': 'application/json' } }).catch(()=>{});
-      if (isCustomer) fetch('/api/chat/customer/messages', { headers: { 'Accept': 'application/json' } }).catch(()=>{});
+      if (isCustomer) fetch(`/api/customer/conversations/${convId}/messages`, { headers: { 'Accept': 'application/json' } }).catch(()=>{});
     } else {
       // notify about messages in other conversations/pages
       if (isAdmin && msg.sender_role === 'customer') {
@@ -793,6 +830,7 @@ function initNisanhoRealtime() {
 
 wireForm('admin-chat-form', 'admin-chat-input', (form) => '/api/chat/admin/conversations/' + form.dataset.conversationId + '/messages');
 wireForm('customer-chat-form', 'customer-chat-input', () => '/api/chat/customer/messages');
+wireForm('live-chat-form', 'live-chat-input', () => '/api/chat/customer/messages');
 
 // Exposed tab switching for customer Messages / Live Chat pages.
 window.switchTab = function(tabName) {
@@ -828,14 +866,54 @@ window.switchTab = function(tabName) {
 };
 
 // Load conversation list for Messages tab (inbox view).
-async function loadCustomerConversations() {
-  try {
-    const r = await fetch('/api/customer/conversations', { headers: { 'Accept': 'application/json' } });
-    const d = await r.json();
-    if (!d || !d.ok) return;
-    renderCustomerConversations(d.conversations || []);
-  } catch (e) {}
-}
+  function showInboxError(message) {
+    const list = document.getElementById('messages-conversation-list');
+    if (!list) return;
+    const hasRendered = !!list.querySelector('.conversation-item') || /No conversations yet/.test(list.innerHTML);
+    let banner = document.getElementById('messages-inbox-error');
+    if (hasRendered) {
+      // Preserve the server-rendered list on a transient API failure and show
+      // the error alongside it instead of wiping the inbox.
+      if (!banner) {
+        banner = document.createElement('div');
+        banner.id = 'messages-inbox-error';
+        banner.className = 'mb-3 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300';
+        list.parentNode.insertBefore(banner, list.firstChild);
+      }
+      banner.textContent = message;
+    } else {
+      if (banner) banner.remove();
+      list.innerHTML = '<div class="empty-state text-rose-400">' + message + '</div>';
+    }
+  }
+
+  function clearInboxError() {
+    const banner = document.getElementById('messages-inbox-error');
+    if (banner) banner.remove();
+  }
+
+  async function loadCustomerConversations() {
+    const list = document.getElementById('messages-conversation-list');
+    if (!list) return;
+    try {
+      const r = await fetch('/api/customer/conversations', { headers: { 'Accept': 'application/json' } });
+      if (!r.ok) {
+        showInboxError(r.status === 503
+          ? 'Live inbox is temporarily unavailable. Please try again shortly.'
+          : 'Unable to load conversations. Please refresh the page.');
+        return;
+      }
+      const d = await r.json();
+      if (!d || !d.ok) {
+        showInboxError('Unable to load conversations. Please refresh the page.');
+        return;
+      }
+      clearInboxError();
+      renderCustomerConversations(d.conversations || []);
+    } catch (e) {
+      showInboxError('Unable to load conversations. Please check your connection.');
+    }
+  }
 
 function renderCustomerConversations(conversations) {
   const list = document.getElementById('messages-conversation-list');
@@ -930,6 +1008,7 @@ window.openCustomerConversation = function(convId) {
     lastMsgId = 0;
     await refreshUnread();
     syncChatHistory(false);
+    if (isCustomer) loadCustomerConversations();
     if (isAdmin) { softRefreshOrdersSection(); softRefreshConversationList(); }
   }
 
@@ -943,6 +1022,7 @@ window.openCustomerConversation = function(convId) {
     lastMsgId = 0;
     syncChatHistory(false);
     refreshUnread();
+    if (isCustomer) loadCustomerConversations();
     if (isAdmin) { softRefreshOrdersSection(); softRefreshConversationList(); }
     if (isCustomer) softRefreshCustomerOrders();
   }
@@ -955,6 +1035,7 @@ window.openCustomerConversation = function(convId) {
   initCustomerNotificationDropdown();
   refreshUnread();
   syncChatHistory(false);
+  loadCustomerConversations();
   startSyncTimer();
   setInterval(pollFallback, 25000);
 }

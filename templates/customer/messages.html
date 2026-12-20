@@ -226,7 +226,12 @@ function openConversation(convId) {
       if (input) input.focus();
     }
   })
-  .catch(() => {});
+  .catch(() => {
+    const container = document.getElementById('messages-history-container');
+    if (container) {
+      container.innerHTML = '<div class="empty-state text-rose-400">Unable to load conversation. Please try again.</div>';
+    }
+  });
 }
 
 function backToConversationList() {
@@ -270,7 +275,27 @@ function backToConversationList() {
         headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf, 'Accept': 'application/json' },
         body: JSON.stringify({ body })
       });
-      const d = await r.json();
+      // Handle non-2xx responses before parsing JSON (avoid crashes on HTML error pages)
+      if (!r.ok) {
+        let msg = 'Failed to send message.';
+        if (r.status === 400) msg = 'Invalid request. Please check your message and try again.';
+        else if (r.status === 401) msg = 'Session expired. Please reload this page and try again.';
+        else if (r.status === 403) msg = 'Access denied. Please reload this page and try again.';
+        else if (r.status === 404) msg = 'Conversation not found. Please start a new conversation.';
+        else if (r.status === 503) msg = 'Service temporarily unavailable. Please try again shortly.';
+        else if (r.status >= 500) msg = 'Server error. Please try again later.';
+        statusEl.textContent = msg;
+        statusEl.className = 'mt-2 text-xs text-rose-400';
+        return;
+      }
+      let d;
+      try {
+        d = await r.json();
+      } catch (jsonErr) {
+        statusEl.textContent = 'Invalid server response. Please try again.';
+        statusEl.className = 'mt-2 text-xs text-rose-400';
+        return;
+      }
       if (d && d.ok && d.message) {
         input.value = '';
         statusEl.textContent = 'Message sent.';
@@ -294,7 +319,7 @@ function backToConversationList() {
         statusEl.className = 'mt-2 text-xs text-rose-400';
       }
     } catch (err) {
-      statusEl.textContent = 'Failed to send message. Check your connection.';
+      statusEl.textContent = 'Failed to send message. Check your connection and try again — your text is kept.';
       statusEl.className = 'mt-2 text-xs text-rose-400';
     } finally {
       sending = false;

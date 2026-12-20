@@ -31,7 +31,7 @@
 <body class="antialiased min-h-screen bg-[#000624] text-slate-100" data-auth-role="{% if session.get('admin_id') %}admin{% elif session.get('customer_id') %}customer{% else %}guest{% endif %}">
   {% block body %}{% endblock %}
   <script src="https://cdn.socket.io/4.7.5/socket.io.min.js" crossorigin="anonymous" defer></script>
-  <script src="{{ url_for('static', filename='js/realtime.js', v='20261218c') }}" defer></script>
+  <script src="{{ url_for('static', filename='js/realtime.js', v='20261220a') }}" defer></script>
   {% block scripts %}{% endblock %}
 </body>
 </html>

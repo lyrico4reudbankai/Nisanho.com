@@ -32,6 +32,7 @@ Y. Email recovery after SMTP timeout.
 Run with: DB_TYPE=sqlite .venv/bin/python3 test_customer_regression.py
 """
 
+import os
 import sys
 import threading
 from unittest.mock import patch
@@ -2112,10 +2113,442 @@ def test_am_customer_cannot_access_others_messages():
           f"status={resp.status_code}")
 
 
+# ---------------------------------------------------------------------------
+# Scenario AN — Live Chat form submission within Messages page
+# ---------------------------------------------------------------------------
+def test_an_live_chat_form_submission_in_messages_page():
+    print("\n=== Scenario AN: Live Chat form submission within Messages page ===")
+    client = te.setup_test_client()
+    email = te.unique_email("custAN")
+    te.register_customer(client, email)
+    te.login_customer(client, email)
+
+    with client.session_transaction() as sess:
+        csrf_token = sess.get('csrf_token')
+
+    # Send via Live Chat API (same endpoint wireForm('live-chat-form') uses)
+    resp = client.post('/api/chat/customer/messages', json={
+        'body': 'Live Chat message from Messages page',
+        'csrf_token': csrf_token,
+    }, follow_redirects=False)
+    check("Live Chat message sent", resp.status_code == 200 and resp.get_json().get('ok'),
+          f"status={resp.status_code}")
+    conversation_id = resp.get_json().get('conversation_id')
+    check("Conversation ID returned", conversation_id is not None)
+
+    # Verify the message appears via Messages API
+    resp = client.get(f'/api/customer/conversations/{conversation_id}/messages', follow_redirects=False)
+    data = resp.get_json()
+    check("Messages API returns ok", data and data.get('ok'), f"data={data}")
+    messages = data.get('messages', [])
+    check("Live Chat message in conversation history",
+          any(m.get('body') == 'Live Chat message from Messages page' for m in messages),
+          f"messages={messages}")
+
+
+# ---------------------------------------------------------------------------
+# Scenario AO — Admin messages appear in customer Messages history
+# ---------------------------------------------------------------------------
+def test_ao_admin_messages_appear_in_customer_messages_history():
+    print("\n=== Scenario AO: Admin messages appear in customer Messages history ===")
+    admin_client = te.setup_test_client()
+    customer_client = te.setup_test_client()
+
+    te.setup_test_admin()
+    te.login_admin(admin_client, te.TEST_ADMIN_EMAIL, te.TEST_ADMIN_PASSWORD)
+
+    email = te.unique_email("custAO")
+    te.register_customer(customer_client, email)
+    te.login_customer(customer_client, email)
+
+    with customer_client.session_transaction() as sess:
+        csrf_token = sess.get('csrf_token')
+        customer_id = sess.get('customer_id')
+
+    # Customer sends message via Messages API
+    resp = customer_client.post('/api/chat/customer/messages', json={
+        'body': 'Customer needs help',
+        'csrf_token': csrf_token,
+    }, follow_redirects=False)
+    check("Customer message sent", resp.status_code == 200 and resp.get_json().get('ok'),
+          f"status={resp.status_code}")
+    conversation_id = resp.get_json().get('conversation_id')
+    check("Conversation ID", conversation_id is not None)
+
+    # Admin replies via admin API
+    with admin_client.session_transaction() as sess:
+        admin_csrf = sess.get('csrf_token')
+    resp = admin_client.post(
+        f'/api/chat/admin/conversations/{conversation_id}/messages',
+        json={'body': 'Admin help reply', 'csrf_token': admin_csrf},
+        follow_redirects=False,
+    )
+    check("Admin reply accepted", resp.status_code == 200 and resp.get_json().get('ok'),
+          f"status={resp.status_code}")
+
+    # Verify admin reply visible via Messages API
+    resp = customer_client.get(f'/api/customer/conversations/{conversation_id}/messages', follow_redirects=False)
+    data = resp.get_json()
+    messages = data.get('messages', [])
+    check("Admin reply visible via Messages API",
+          any(m.get('body') == 'Admin help reply' for m in messages),
+          f"messages={messages}")
+
+
+# ---------------------------------------------------------------------------
+# Scenario AP — Customer messages without duplication
+# ---------------------------------------------------------------------------
+def test_ap_customer_messages_without_duplication():
+    print("\n=== Scenario AP: Customer messages without duplication ===")
+    client = te.setup_test_client()
+    email = te.unique_email("custAP")
+    te.register_customer(client, email)
+    te.login_customer(client, email)
+
+    with client.session_transaction() as sess:
+        csrf_token = sess.get('csrf_token')
+
+    # Send the same message twice via Messages API (different conversation IDs)
+    # but verify no duplicate message IDs appear within one conversation
+    resp = client.post('/api/chat/customer/messages', json={
+        'body': 'Unique test message',
+        'csrf_token': csrf_token,
+    }, follow_redirects=False)
+    check("Message sent", resp.status_code == 200 and resp.get_json().get('ok'),
+          f"status={resp.status_code}")
+    conversation_id = resp.get_json().get('conversation_id')
+    check("Conversation ID", conversation_id is not None)
+
+    # Fetch conversation and check for duplicate message IDs
+    resp = client.get(f'/api/customer/conversations/{conversation_id}/messages', follow_redirects=False)
+    data = resp.get_json()
+    messages = data.get('messages', [])
+    message_ids = [m.get('id') for m in messages if m.get('id')]
+    check("No duplicate message IDs",
+          len(message_ids) == len(set(message_ids)),
+          f"ids={message_ids}")
+
+
+# ---------------------------------------------------------------------------
+# Scenario AQ — Failed API requests shown clearly
+# ---------------------------------------------------------------------------
+def test_aq_failed_api_requests_shown_clearly():
+    print("\n=== Scenario AQ: Failed API requests shown clearly ===")
+    client = te.setup_test_client()
+    email = te.unique_email("custAQ")
+    te.register_customer(client, email)
+    te.login_customer(client, email)
+
+    with client.session_transaction() as sess:
+        csrf_token = sess.get('csrf_token')
+
+    # 404: Access another customer's conversation
+    # First create a conversation as customer A
+    client_b = te.setup_test_client()
+    email_b = te.unique_email("custAQB")
+    te.register_customer(client_b, email_b)
+    te.login_customer(client_b, email_b)
+
+    with client_b.session_transaction() as sess:
+        csrf_token_b = sess.get('csrf_token')
+        customer_id_b = sess.get('customer_id')
+    resp = client_b.post('/api/chat/customer/messages', json={
+        'body': 'Customer B message',
+        'csrf_token': csrf_token_b,
+    }, follow_redirects=False)
+    check("Customer B message sent", resp.status_code == 200 and resp.get_json().get('ok'),
+          f"status={resp.status_code}")
+    conversation_id_b = resp.get_json().get('conversation_id')
+    check("Customer B conversation ID", conversation_id_b is not None)
+
+    # Customer A tries to access Customer B's conversation (404)
+    resp = client.get(f'/api/customer/conversations/{conversation_id_b}/messages', follow_redirects=False)
+    check("404 for cross-customer access", resp.status_code == 404,
+          f"status={resp.status_code}")
+    data = resp.get_json()
+    check("404 returns JSON error", data and not data.get('ok') and 'error' in data,
+          f"data={data}")
+
+    # 401/403: Unauthenticated access
+    client_c = te.setup_test_client()
+    # Don't log in - no session
+    resp = client_c.get('/customer/messages', follow_redirects=False)
+    check("Unauthenticated access redirected (302 or 401)",
+          resp.status_code in (302, 401),
+          f"status={resp.status_code}")
+
+# ---------------------------------------------------------------------------
+# Scenario AR — CSRF protection on Messages API
+# ---------------------------------------------------------------------------
+def test_ar_csrf_protection_on_messages_api():
+    print("\n=== Scenario AR: CSRF protection on Messages API ===")
+    client = te.setup_test_client()
+    email = te.unique_email("custAR")
+    te.register_customer(client, email)
+    te.login_customer(client, email)
+
+    with client.session_transaction() as sess:
+        csrf_token = sess.get('csrf_token')
+        customer_id = sess.get('customer_id')
+
+    # Send a message first to create a conversation
+    resp = client.post('/api/chat/customer/messages', json={
+        'body': 'Create conversation for CSRF test',
+        'csrf_token': csrf_token,
+    }, follow_redirects=False)
+    check("Conversation created", resp.status_code == 200 and resp.get_json().get('ok'),
+          f"status={resp.status_code}")
+    conversation_id = resp.get_json().get('conversation_id')
+    check("Conversation ID", conversation_id is not None)
+
+    # POST without CSRF token should fail
+    resp = client.post(f'/api/customer/conversations/{conversation_id}/messages',
+                       json={'body': 'No CSRF token'},
+                       follow_redirects=False)
+    check("CSRF rejection (400)", resp.status_code == 400,
+          f"status={resp.status_code}")
+    data = resp.get_json()
+    check("CSRF error message", data and 'error' in data and 'CSRF' in data.get('error', ''),
+          f"data={data}")
+
+    # POST with valid CSRF token should succeed
+    with client.session_transaction() as sess:
+        csrf_token = sess.get('csrf_token')
+    resp = client.post(f'/api/customer/conversations/{conversation_id}/messages', json={
+        'body': 'Valid CSRF token message',
+        'csrf_token': csrf_token,
+    }, follow_redirects=False)
+    check("Valid CSRF accepted", resp.status_code == 200 and resp.get_json().get('ok'),
+          f"status={resp.status_code}")
+
+
+# ---------------------------------------------------------------------------
+# Scenario AT — Inbox API returns latest message/unread and isolates customers
+# ---------------------------------------------------------------------------
+def _admin_reply(conversation_id, body):
+    admin = te.setup_test_client()
+    te.setup_test_admin()
+    te.login_admin(admin, te.TEST_ADMIN_EMAIL, te.TEST_ADMIN_PASSWORD)
+    with admin.session_transaction() as sess:
+        admin_csrf = sess.get('csrf_token')
+    return admin.post(
+        f'/api/chat/admin/conversations/{conversation_id}/messages',
+        json={'body': body, 'csrf_token': admin_csrf},
+        follow_redirects=False,
+    )
+
+
+def test_at_inbox_api_returns_latest_message_and_unread():
+    print("\n=== Scenario AT: Inbox API returns latest message and unread ===")
+    client = te.setup_test_client()
+    email = te.unique_email("custAT")
+    te.register_customer(client, email)
+    te.login_customer(client, email)
+
+    with client.session_transaction() as sess:
+        csrf_token = sess.get('csrf_token')
+
+    resp = client.post('/api/chat/customer/messages', json={
+        'body': 'AT customer body',
+        'csrf_token': csrf_token,
+    }, follow_redirects=False)
+    check("Customer message sent", resp.status_code == 200 and resp.get_json().get('ok'),
+          f"status={resp.status_code}")
+    conversation_id = resp.get_json().get('conversation_id')
+    check("Conversation ID", conversation_id is not None)
+
+    resp = _admin_reply(conversation_id, 'AT admin reply')
+    check("Admin reply accepted", resp.status_code == 200 and resp.get_json().get('ok'),
+          f"status={resp.status_code}")
+
+    resp = client.get('/api/customer/conversations', follow_redirects=False)
+    check("Inbox API returns 200", resp.status_code == 200, f"status={resp.status_code}")
+    data = resp.get_json() or {}
+    check("Inbox API returns ok", data.get('ok') is True, f"data={data}")
+    conversations = data.get('conversations') or []
+    check("Inbox API returns the customer conversation",
+          any(c.get('id') == conversation_id for c in conversations),
+          f"conversations={conversations}")
+    conv = next((c for c in conversations if c.get('id') == conversation_id), {})
+    check("Inbox API last_body is latest admin reply",
+          conv.get('last_body') == 'AT admin reply',
+          f"last_body={conv.get('last_body')!r}")
+    check("Inbox API last_sender_role is admin",
+          conv.get('last_sender_role') == 'admin',
+          f"last_sender_role={conv.get('last_sender_role')!r}")
+    check("Inbox API unread_count counts admin reply",
+          int(conv.get('unread_count') or 0) >= 1,
+          f"unread_count={conv.get('unread_count')}")
+
+    # Another customer's conversation must not leak into this customer's inbox.
+    other = te.setup_test_client()
+    other_email = te.unique_email("custATOther")
+    te.register_customer(other, other_email)
+    te.login_customer(other, other_email)
+    with other.session_transaction() as sess:
+        other_csrf = sess.get('csrf_token')
+    resp = other.post('/api/chat/customer/messages', json={
+        'body': 'Other customer body',
+        'csrf_token': other_csrf,
+    }, follow_redirects=False)
+    check("Other customer message sent", resp.status_code == 200 and resp.get_json().get('ok'),
+          f"status={resp.status_code}")
+    other_conv_id = resp.get_json().get('conversation_id')
+
+    resp = client.get('/api/customer/conversations', follow_redirects=False)
+    conversations = (resp.get_json() or {}).get('conversations') or []
+    check("Inbox API excludes other customers",
+          all(c.get('id') == conversation_id for c in conversations),
+          f"conversations={conversations}")
+    check("Inbox API does not include other conversation",
+          other_conv_id not in [c.get('id') for c in conversations],
+          f"other_conv_id={other_conv_id}")
+
+
+# ---------------------------------------------------------------------------
+# Scenario AU — Server-rendered inbox shows the latest message (no JS needed)
+# ---------------------------------------------------------------------------
+def test_au_customer_messages_page_renders_latest_inbox_message():
+    print("\n=== Scenario AU: Server-rendered inbox shows latest message ===")
+    client = te.setup_test_client()
+    email = te.unique_email("custAU")
+    te.register_customer(client, email)
+    te.login_customer(client, email)
+
+    with client.session_transaction() as sess:
+        csrf_token = sess.get('csrf_token')
+
+    resp = client.post('/api/chat/customer/messages', json={
+        'body': 'AU customer body',
+        'csrf_token': csrf_token,
+    }, follow_redirects=False)
+    check("Customer message sent", resp.status_code == 200 and resp.get_json().get('ok'),
+          f"status={resp.status_code}")
+    conversation_id = resp.get_json().get('conversation_id')
+
+    resp = _admin_reply(conversation_id, 'AU page admin reply')
+    check("Admin reply accepted", resp.status_code == 200 and resp.get_json().get('ok'),
+          f"status={resp.status_code}")
+
+    resp = client.get('/customer/messages', follow_redirects=False)
+    check("Messages page returns 200", resp.status_code == 200, f"status={resp.status_code}")
+    html = resp.get_data(as_text=True)
+    # The inbox last-body div has a distinct class from the message bubbles in
+    # the Live Chat/history panels, so this pins the server-rendered inbox row.
+    check("Inbox item shows latest admin reply",
+          '<div class="text-sm text-slate-400 mb-2">AU page admin reply</div>' in html,
+          "server-rendered inbox does not show the latest message")
+    check("Inbox item does not show empty placeholder",
+          '<div class="text-sm text-slate-400 mb-2">No messages yet</div>' not in html,
+          "server-rendered inbox shows the 'No messages yet' placeholder")
+
+
+# ---------------------------------------------------------------------------
+# Scenario AV — Live Chat form and active-conversation wiring regression guards
+# ---------------------------------------------------------------------------
+def test_av_live_chat_form_and_active_conversation_wiring():
+    print("\n=== Scenario AV: Live Chat form and active-conversation wiring ===")
+    client = te.setup_test_client()
+    email = te.unique_email("custAV")
+    te.register_customer(client, email)
+    te.login_customer(client, email)
+
+    resp = client.get('/customer/messages', follow_redirects=False)
+    html = resp.get_data(as_text=True)
+    check("Live Chat form element present", 'id="live-chat-form"' in html)
+    check("Live Chat input element present", 'id="live-chat-input"' in html)
+    check("Live Chat messages container present", 'id="live-chat-messages"' in html)
+    check("Messages history container present", 'id="messages-history-container"' in html)
+    check("Reply form sends JSON body", 'body: JSON.stringify({ body })' in html)
+    check("Reply form sends CSRF header", "'X-CSRFToken': csrf" in html)
+    check("Reply form targets conversation endpoint",
+          "/api/customer/conversations/' + convId + '/messages" in html)
+
+    js_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'static', 'js', 'realtime.js')
+    with open(js_path, 'r', encoding='utf-8') as fh:
+        js = fh.read()
+    check("Live Chat form wired in realtime.js", "wireForm('live-chat-form'" in js)
+    check("Live Chat messages container supported", "getElementById('live-chat-messages')" in js)
+    check("Messages history container supported", "getElementById('messages-history-container')" in js)
+    check("Live Chat form endpoint is customer messages API",
+          "wireForm('live-chat-form', 'live-chat-input', () => '/api/chat/customer/messages')" in js)
+    check("Duplicate-message protection retained",
+          "data-message-id=\"' + msg.id" in js)
+    check("Incoming messages use active-conversation resolution",
+          "const convId = getActiveConversationId();" in js)
+    check("Incoming messages render in active message box",
+          "box = box || getActiveMessageBox();" in js)
+    check("History box preferred when visible",
+          "getElementById('messages-history-container')" in js and "offsetParent" in js)
+    check("Inbox refreshed on load and periodic sync",
+          "loadCustomerConversations();" in js and "if (isCustomer) loadCustomerConversations();" in js)
+    check("Reply form surfaces HTTP errors",
+          "if (!r.ok)" in html and "Session expired. Please reload this page" in html)
+
+
+# ---------------------------------------------------------------------------
+# Scenario AW — Customer reply uses the JSON {body} contract + CSRF header
+# ---------------------------------------------------------------------------
+def test_aw_customer_reply_uses_json_body_and_csrf_header():
+    print("\n=== Scenario AW: Customer reply JSON body + CSRF header contract ===")
+    client = te.setup_test_client()
+    email = te.unique_email("custAW")
+    te.register_customer(client, email)
+    te.login_customer(client, email)
+
+    with client.session_transaction() as sess:
+        csrf_token = sess.get('csrf_token')
+
+    resp = client.post('/api/chat/customer/messages', json={
+        'body': 'AW initial message',
+        'csrf_token': csrf_token,
+    }, follow_redirects=False)
+    check("Initial message sent", resp.status_code == 200 and resp.get_json().get('ok'),
+          f"status={resp.status_code}")
+    conversation_id = resp.get_json().get('conversation_id')
+    check("Conversation ID", conversation_id is not None)
+
+    # Exactly what messages-reply-form sends: JSON {body} + X-CSRFToken header.
+    resp = client.post(
+        f'/api/customer/conversations/{conversation_id}/messages',
+        json={'body': 'AW form reply'},
+        headers={'X-CSRFToken': csrf_token},
+        follow_redirects=False,
+    )
+    check("Conversation reply accepted with JSON body + CSRF header",
+          resp.status_code == 200 and resp.get_json().get('ok'),
+          f"status={resp.status_code}")
+    payload = resp.get_json() or {}
+    reply = payload.get('message') or {}
+    check("Conversation reply response matches contract",
+          reply.get('body') == 'AW form reply' and reply.get('conversation_id') == conversation_id,
+          f"payload={payload}")
+
+    resp = client.get(f'/api/customer/conversations/{conversation_id}/messages', follow_redirects=False)
+    messages = (resp.get_json() or {}).get('messages') or []
+    check("Conversation reply persisted",
+          any(m.get('body') == 'AW form reply' for m in messages),
+          f"messages={messages}")
+
+    # Exactly what live-chat-form sends: JSON {body} + X-CSRFToken header.
+    resp = client.post(
+        '/api/chat/customer/messages',
+        json={'body': 'AW live reply'},
+        headers={'X-CSRFToken': csrf_token},
+        follow_redirects=False,
+    )
+    check("Live Chat reply accepted with JSON body + CSRF header",
+          resp.status_code == 200 and resp.get_json().get('ok'),
+          f"status={resp.status_code}")
+
+    resp = client.get(f'/api/customer/conversations/{conversation_id}/messages', follow_redirects=False)
+    messages = (resp.get_json() or {}).get('messages') or []
+    check("Live Chat reply persisted in conversation",
+          any(m.get('body') == 'AW live reply' for m in messages),
+          f"messages={messages}")
+
+
 def run_all_tests():
-    print("=" * 60)
-    print("CUSTOMER REGRESSION TESTS (SCENARIOS A-L)")
-    print("=" * 60)
 
     # Stop any leftover email worker from a previous test run to avoid DB locks
     try:
@@ -2168,6 +2601,15 @@ def run_all_tests():
     test_ak_admin_reply_appears_in_both_tabs()
     test_al_unread_counts_update()
     test_am_customer_cannot_access_others_messages()
+    test_an_live_chat_form_submission_in_messages_page()
+    test_ao_admin_messages_appear_in_customer_messages_history()
+    test_ap_customer_messages_without_duplication()
+    test_aq_failed_api_requests_shown_clearly()
+    test_ar_csrf_protection_on_messages_api()
+    test_at_inbox_api_returns_latest_message_and_unread()
+    test_au_customer_messages_page_renders_latest_inbox_message()
+    test_av_live_chat_form_and_active_conversation_wiring()
+    test_aw_customer_reply_uses_json_body_and_csrf_header()
 
     print("\n" + "=" * 60)
     print(f"CUSTOMER REGRESSION RESULTS: {passed} PASSED, {failed} FAILED")

@@ -4044,21 +4044,14 @@ def api_customer_chat_unread():
 # ----------------------------------------------------------------------
 # Customer Messages (Conversation Inbox) API
 # ----------------------------------------------------------------------
-@app.route('/customer/messages')
-@customer_required
-def customer_messages():
-    customer_id = session['customer_id']
-    conv = get_or_create_conversation_for_customer(customer_id)
-    messages = list_messages(conv['id'])
-    mark_messages_read(conv['id'], 'customer')
-    return render_template('customer/messages.html', conversation=conv, messages=messages)
+def list_conversations_for_customer(customer_id: int):
+    """Return the customer's conversations with latest-message/unread data.
 
-
-@app.route('/api/customer/conversations', methods=['GET'])
-@customer_required
-def api_customer_conversations():
-    customer_id = session['customer_id']
-    convs = fetch_all(
+    Shared by the Messages page render and the inbox API so the server-rendered
+    inbox cannot drift from the API (it previously received the bare conversation
+    row, which had no last_body/unread_count).
+    """
+    return fetch_all(
         _translate_query(
             """
             SELECT c.id, c.customer_id, c.created_at, c.updated_at, c.last_message_at,
@@ -4073,8 +4066,30 @@ def api_customer_conversations():
             """
         ),
         (customer_id,),
-    )
-    return jsonify({'ok': True, 'conversations': convs or []})
+    ) or []
+
+
+@app.route('/customer/messages')
+@customer_required
+def customer_messages():
+    customer_id = session['customer_id']
+    conv = get_or_create_conversation_for_customer(customer_id)
+    messages = list_messages(conv['id'])
+    mark_messages_read(conv['id'], 'customer')
+    # Pass the full conversation row (last_body/unread_count) so the initial
+    # inbox render is correct even before the JS inbox refresh completes.
+    conversations = list_conversations_for_customer(customer_id)
+    selected = next((c for c in conversations if c['id'] == conv['id']),
+                    conversations[0] if conversations else conv)
+    return render_template('customer/messages.html', conversation=selected, messages=messages)
+
+
+@app.route('/api/customer/conversations', methods=['GET'])
+@customer_required
+def api_customer_conversations():
+    customer_id = session['customer_id']
+    convs = list_conversations_for_customer(customer_id)
+    return jsonify({'ok': True, 'conversations': convs})
 
 
 @app.route('/api/customer/conversations/<int:conv_id>/messages', methods=['GET', 'POST'])
