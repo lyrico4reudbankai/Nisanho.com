@@ -45,7 +45,7 @@
             <div class="text-sm font-semibold text-slate-100">{{ customer.full_name }}</div>
             <div class="text-[10px] text-slate-400 truncate">{{ customer.email }}</div>
           </div>
-          <a href="{{ url_for('customer_dashboard') }}#account" class="block px-4 py-2.5 text-sm text-slate-300 hover:bg-slate-700/30 hover:text-slate-100 transition-colors"><i class="fa-solid fa-user mr-2 text-cyan-400"></i>My Account</a>
+          <a href="{{ url_for('customer_dashboard') }}#account" class="block px-4 py-2.5 text-sm text-slate-300 hover:bg-slate-700/30 hover:text-slate-100 transition-colors" onclick="switchSection('account'); toggleAccountMenu()"><i class="fa-solid fa-user mr-2 text-cyan-400"></i>My Account</a>
           <button class="block px-4 py-2.5 text-sm text-slate-300 hover:bg-slate-700/30 hover:text-slate-100 transition-colors" onclick="switchSection('messages'); toggleAccountMenu()"><i class="fa-solid fa-comments mr-2 text-cyan-400"></i>Messages</button>
           <hr class="my-1 border-slate-700/40">
           <form method="POST" action="{{ url_for('customer_logout') }}" class="inline w-full">
@@ -79,12 +79,12 @@
         </div>
       </div>
       <nav class="flex-1 px-4 space-y-1">
-        <a href="{{ url_for('customer_dashboard') }}#home" class="nav-item flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:bg-slate-700/30 hover:text-slate-100 transition-colors active-nav bg-slate-700/30 text-slate-100" data-section="home"><i class="fa-solid fa-house w-5"></i>Home</a>
-        <a href="{{ url_for('customer_dashboard') }}#place-order" class="nav-item flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:bg-slate-700/30 hover:text-slate-100 transition-colors" data-section="place-order"><i class="fa-solid fa-truck-fast w-5"></i>Place an Order</a>
-        <a href="{{ url_for('customer_dashboard') }}#my-orders" class="nav-item flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:bg-slate-700/30 hover:text-slate-100 transition-colors" data-section="my-orders"><i class="fa-solid fa-box-archive w-5"></i>My Shipments</a>
+        <a href="{{ url_for('customer_dashboard') }}#home" class="nav-item flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:bg-slate-700/30 hover:text-slate-100 transition-colors active-nav bg-slate-700/30 text-slate-100" data-section="home" onclick="switchSection('home')"><i class="fa-solid fa-house w-5"></i>Home</a>
+        <a href="{{ url_for('customer_dashboard') }}#place-order" class="nav-item flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:bg-slate-700/30 hover:text-slate-100 transition-colors" data-section="place-order" onclick="switchSection('place-order')"><i class="fa-solid fa-truck-fast w-5"></i>Place an Order</a>
+        <a href="{{ url_for('customer_dashboard') }}#my-orders" class="nav-item flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:bg-slate-700/30 hover:text-slate-100 transition-colors" data-section="my-orders" onclick="switchSection('my-orders')"><i class="fa-solid fa-box-archive w-5"></i>My Shipments</a>
         <button class="nav-item flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:bg-slate-700/30 hover:text-slate-100 transition-colors relative" onclick="switchSection('messages')" data-section="messages"><i class="fa-solid fa-comments w-5"></i>Messages <span id="sidebar-chat-badge" class="ml-auto inline-flex items-center justify-center min-w-[1.1rem] h-5 px-1.5 rounded-full bg-white text-orange-600 text-[10px] font-bold hidden">0</span></button>
-        <a href="{{ url_for('customer_dashboard') }}#notifications" class="nav-item flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:bg-slate-700/30 hover:text-slate-100 transition-colors relative" data-section="notifications"><i class="fa-solid fa-bell w-5"></i>Notifications <span id="sidebar-notif-badge" class="ml-auto inline-flex items-center justify-center min-w-[1.1rem] h-5 px-1.5 rounded-full bg-orange-500 text-white text-[10px] font-bold hidden">0</span></a>
-        <a href="{{ url_for('customer_dashboard') }}#account" class="nav-item flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:bg-slate-700/30 hover:text-slate-100 transition-colors" data-section="account"><i class="fa-solid fa-user w-5"></i>My Account</a>
+        <a href="{{ url_for('customer_dashboard') }}#notifications" class="nav-item flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:bg-slate-700/30 hover:text-slate-100 transition-colors relative" data-section="notifications" onclick="switchSection('notifications')"><i class="fa-solid fa-bell w-5"></i>Notifications <span id="sidebar-notif-badge" class="ml-auto inline-flex items-center justify-center min-w-[1.1rem] h-5 px-1.5 rounded-full bg-orange-500 text-white text-[10px] font-bold hidden">0</span></a>
+        <a href="{{ url_for('customer_dashboard') }}#account" class="nav-item flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:bg-slate-700/30 hover:text-slate-100 transition-colors" data-section="account" onclick="switchSection('account')"><i class="fa-solid fa-user w-5"></i>My Account</a>
       </nav>
       <div class="px-6 py-4 border-t border-slate-700/30">
         <form method="POST" action="{{ url_for('customer_logout') }}" class="w-full">
@@ -372,7 +372,7 @@
   </div>
 
   <!-- Mobile Navigation Overlay -->
-  <div id="mobile-nav-overlay" class="fixed inset-0 bg-black/80 z-50 hidden flex flex-col" onclick="toggleMobileNav()">
+  <div id="mobile-nav-overlay" class="fixed inset-0 bg-black/80 z-50 hidden flex flex-col" onclick="if (event.target === this) toggleMobileNav()">
     <div class="bg-[#000624] w-80 shadow-2xl border-r border-slate-700/40 transform translate-x-full transition-transform duration-300" id="mobile-nav-panel">
       <div class="px-6 py-5 flex justify-between items-center border-b border-slate-700/30">
         <button onclick="toggleMobileNav()" class="text-slate-400 hover:text-slate-100"><i class="fa-solid fa-times text-lg"></i></button>

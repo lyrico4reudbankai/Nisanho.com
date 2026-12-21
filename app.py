@@ -4067,7 +4067,7 @@ def list_conversations_for_customer(customer_id: int):
                    (SELECT m.sender_name FROM dbo.chat_messages m WHERE m.conversation_id=c.id ORDER BY m.created_at DESC, m.id DESC LIMIT 1) AS last_sender_name
             FROM dbo.conversations c
             WHERE c.customer_id = ?
-            ORDER BY c.last_message_at DESC NULLS LAST, c.updated_at DESC, c.id DESC
+            ORDER BY c.last_message_at IS NULL, c.last_message_at DESC, c.updated_at DESC, c.id DESC
             """
         ),
         (customer_id,),
