@@ -1,87 +1,738 @@
 {% extends "shared/base.html" %}
-{% block title %}Customer Dashboard - Nisanho Logistics{% endblock %}
+{% block title %}Customer Portal - Nisanho Logistics{% endblock %}
 {% block body %}
-<div class="min-h-screen">
-  <header class="sticky top-0 z-20 px-4 sm:px-6 lg:px-8 py-4 border-b border-orange-500/20 bg-[#050814]/70 backdrop-blur-xl">
-    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-      <div class="flex items-center gap-3">
-        <img src="{{ url_for('static', filename='images/nisanho-logo.jpg') }}" alt="Nisanho Logistics logo" class="w-10 h-10 rounded-full object-cover border border-orange-500/30 bg-white" />
-        <div>
-          <h1 class="text-xl font-heading font-extrabold text-orange-50">Customer Dashboard</h1>
-          <p class="text-sm text-slate-400">Welcome, {{ customer.full_name }}</p>
-        </div>
+<div class="min-h-screen flex flex-col">
+  <!-- Top Bar -->
+  <header class="sticky top-0 z-30 px-4 sm:px-6 lg:px-8 py-3 border-b border-orange-500/20 bg-[#050814]/80 backdrop-blur-xl flex items-center justify-between">
+    <div class="flex items-center gap-3 cursor-pointer" onclick="location.href='{{ url_for('customer_dashboard') }}'">
+      <img src="{{ url_for('static', filename='images/nisanho-logo.jpg') }}" alt="Nisanho Logistics logo" class="w-9 h-9 rounded-full object-cover border border-orange-500/30 bg-white" />
+      <div>
+        <div class="font-heading font-extrabold text-orange-50 text-sm tracking-tight">Nisanho</div>
+        <div class="text-[10px] text-slate-400 tracking-wider uppercase">Customer Portal</div>
       </div>
-      <div class="flex items-center gap-2">
-        <a href="{{ url_for('customer_messages') }}" class="btn-cyan px-3 py-2 rounded-lg text-sm relative"><i class="fa-solid fa-comments mr-2"></i>Messages <span id="customer-chat-badge" class="hidden ml-1 inline-flex items-center justify-center min-w-[1.1rem] h-5 px-1.5 rounded-full bg-white text-orange-600 text-xs font-bold">0</span></a>
-        <div class="ml-4 relative">
-          <button id="customer-notification-bell" class="p-2 rounded-lg hover:bg-slate-700/50 text-slate-400 hover:text-slate-100 transition-colors" aria-label="Notifications">
-            <i class="fa-solid fa-bell text-lg"></i>
-            <span id="customer-notification-badge" class="absolute top-1 right-1 inline-flex items-center justify-center min-w-[1.25rem] h-5 px-1.5 rounded-full bg-orange-500 text-white text-[10px] font-bold hidden">0</span>
-          </button>
-          <div id="customer-notification-dropdown" class="hidden absolute right-0 mt-2 w-80 bg-[#000A3C] border border-orange/30 rounded-lg shadow-2xl z-50 divide-y divide-slate-700/40">
-            <div class="px-4 py-3 border-b border-slate-700/40">
-              <div class="flex items-center justify-between">
-                <h3 class="text-sm font-semibold text-slate-100">Notifications</h3>
-                <button id="customer-mark-all-read" class="text-xs text-cyan-400 hover:text-cyan-300">Mark all read</button>
-              </div>
-            </div>
-            <div id="customer-notification-list" class="max-h-96 overflow-y-auto py-2">
-              <div class="px-4 py-4 text-center text-sm text-slate-500">No notifications</div>
-            </div>
-            <div class="px-4 py-3 border-t border-slate-700/40">
-              <a href="{{ url_for('customer_chat') }}" class="block w-full text-center text-sm text-cyan-300 hover:text-cyan-200 px-3 py-2 rounded-lg hover:bg-slate-700/30"><i class="fa-solid fa-comments mr-2"></i>Go to Live Chat</a>
+    </div>
+
+    <div class="flex items-center gap-3 sm:gap-4">
+      <button onclick="switchSection('messages')" class="btn-cyan px-3 py-1.5 rounded-lg text-sm relative flex items-center gap-2 hidden sm:flex"><i class="fa-solid fa-comments text-[11px]"></i>Messages <span id="customer-chat-badge" class="hidden ml-1 inline-flex items-center justify-center min-w-[1.1rem] h-5 px-1.5 rounded-full bg-white text-orange-600 text-[10px] font-bold">0</span></button>
+      <div class="ml-3 relative">
+        <button id="customer-notification-bell" class="p-2 rounded-lg hover:bg-slate-700/50 text-slate-400 hover:text-slate-100 transition-colors" aria-label="Notifications">
+          <i class="fa-solid fa-bell text-lg"></i>
+          <span id="customer-notification-badge" class="absolute top-1 right-1 inline-flex items-center justify-center min-w-[1.25rem] h-5 px-1.5 rounded-full bg-orange-500 text-white text-[10px] font-bold hidden">0</span>
+        </button>
+        <div id="customer-notification-dropdown" class="hidden absolute right-0 mt-2 w-80 bg-[#000A3C] border border-orange/30 rounded-lg shadow-2xl z-50 divide-y divide-slate-700/40">
+          <div class="px-4 py-3 border-b border-slate-700/40">
+            <div class="flex items-center justify-between">
+              <h3 class="text-sm font-semibold text-slate-100">Notifications</h3>
+              <button id="customer-mark-all-read" class="text-xs text-cyan-400 hover:text-cyan-300">Mark all read</button>
             </div>
           </div>
+          <div id="customer-notification-list" class="max-h-96 overflow-y-auto py-2">
+            <div class="px-4 py-4 text-center text-sm text-slate-500">No notifications</div>
+          </div>
+          <div class="px-4 py-3 border-t border-slate-700/40">
+            <a href="{{ url_for('customer_chat') }}" class="block w-full text-center text-sm text-cyan-300 hover:text-cyan-200 px-3 py-2 rounded-lg hover:bg-slate-700/30"><i class="fa-solid fa-comments mr-2"></i>Go to Live Chat</a>
+          </div>
         </div>
-        <a href="{{ url_for('customer_home') }}" class="btn-outline-cyan px-3 py-2 rounded-lg text-sm"><i class="fa-solid fa-globe mr-2"></i>Website</a>
-        <form method="POST" action="{{ url_for('customer_logout') }}" class="inline">
-          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-          <button type="submit" class="btn-outline-cyan px-3 py-2 rounded-lg text-sm"><i class="fa-solid fa-right-from-bracket mr-2"></i>Logout</button>
-        </form>
       </div>
+      <div class="flex items-center gap-2 pl-3 border-l border-slate-700/30">
+        <div class="text-right hidden sm:block">
+          <div class="font-medium text-slate-100 text-sm">{{ customer.full_name }}</div>
+          <div class="text-[10px] text-slate-400">{{ customer.email }}</div>
+        </div>
+        <img src="{{ url_for('static', filename='images/nisanho-logo.jpg') }}" alt="Account" class="w-8 h-8 rounded-full object-cover border border-orange-500/30 bg-white cursor-pointer" onclick="toggleAccountMenu()">
+        <div id="account-menu" class="hidden absolute right-0 mt-2 w-48 bg-[#000A3C] border border-orange/30 rounded-lg shadow-2xl z-50 divide-y divide-slate-700/40">
+          <div class="px-4 py-3 border-b border-slate-700/40">
+            <div class="text-sm font-semibold text-slate-100">{{ customer.full_name }}</div>
+            <div class="text-[10px] text-slate-400 truncate">{{ customer.email }}</div>
+          </div>
+          <a href="{{ url_for('customer_dashboard') }}#account" class="block px-4 py-2.5 text-sm text-slate-300 hover:bg-slate-700/30 hover:text-slate-100 transition-colors"><i class="fa-solid fa-user mr-2 text-cyan-400"></i>My Account</a>
+          <button class="block px-4 py-2.5 text-sm text-slate-300 hover:bg-slate-700/30 hover:text-slate-100 transition-colors" onclick="switchSection('messages'); toggleAccountMenu()"><i class="fa-solid fa-comments mr-2 text-cyan-400"></i>Messages</button>
+          <hr class="my-1 border-slate-700/40">
+          <form method="POST" action="{{ url_for('customer_logout') }}" class="inline w-full">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button type="submit" class="block w-full text-left px-4 py-2.5 text-sm text-rose-400 hover:bg-slate-700/30 hover:text-rose-300 transition-colors"><i class="fa-solid fa-right-from-bracket mr-2"></i>Logout</button>
+          </form>
+        </div>
+      </div>
+      <button id="mobile-menu-btn" class="p-2 rounded-lg hover:bg-slate-700/50 text-slate-400 hover:text-slate-100 transition-colors sm:hidden" onclick="toggleMobileNav()">
+        <i class="fa-solid fa-bars text-lg"></i>
+      </button>
     </div>
   </header>
 
-  <div class="px-4 sm:px-6 lg:px-8 py-6 space-y-6">
+  <!-- Flash messages -->
+  <div class="px-4 sm:px-6 lg:px-8 pt-3">
     {% with messages = get_flashed_messages(with_categories=true) %}
       {% if messages %}{% for category, message in messages %}<div class="flash flash-{{ category }}">{{ message }}</div>{% endfor %}{% endif %}
     {% endwith %}
+  </div>
 
-    <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
-      <div class="stat-card glow-cyan"><div class="stat-label">Total Orders</div><div class="stat-value">{{ stats.total }}</div></div>
-      <div class="stat-card"><div class="stat-label">Pending</div><div class="stat-value text-amber-300">{{ stats.pending }}</div></div>
-      <div class="stat-card"><div class="stat-label">Approved</div><div class="stat-value text-emerald-300">{{ stats.approved }}</div></div>
-      <div class="stat-card"><div class="stat-label">Rejected</div><div class="stat-value text-rose-300">{{ stats.rejected }}</div></div>
-    </div>
-
-    <div class="card">
-      <div class="card-header flex items-center justify-between">
-        <div class="section-title"><i class="fa-solid fa-box-archive text-cyan-300"></i> My Orders</div>
-        <a href="{{ url_for('customer_home') }}#quote" class="btn-cyan px-3 py-1.5 rounded-lg text-sm"><i class="fa-solid fa-plus mr-1"></i>Submit New Order</a>
+  <!-- Main Layout: Sidebar + Content -->
+  <div class="flex-1 flex">
+    <!-- Desktop Sidebar -->
+    <aside class="hidden lg:flex flex-col w-64 border-r border-slate-700/30 bg-[#000624]/50">
+      <div class="flex items-center gap-3 px-6 py-5 cursor-pointer" onclick="location.href='{{ url_for('customer_dashboard') }}'">
+        <img src="{{ url_for('static', filename='images/nisanho-logo.jpg') }}" alt="Nisanho Logistics logo" class="w-8 h-8 rounded-full object-cover border border-orange-500/30 bg-white" />
+        <div>
+          <div class="font-heading font-extrabold text-orange-50 text-xs tracking-tight">Nisanho</div>
+          <div class="text-[9px] text-slate-500 tracking-wider uppercase">Portal</div>
+        </div>
       </div>
-      <div class="card-body p-0 overflow-x-auto">
-        {% if orders %}
-        <table class="admin-table min-w-[900px]">
-          <thead><tr><th>ID</th><th>Tracking</th><th>Service</th><th>Route</th><th>Status</th><th>Submitted</th><th>Action</th></tr></thead>
-          <tbody id="customer-orders-tbody">
-            {% for o in orders %}
-            <tr>
-              <td>#{{ o.id }}</td>
-              <td class="tracking-mono text-cyan-300">{{ o.tracking_number or '-' }}</td>
-              <td>{{ o.service_required or '-' }}</td>
-              <td class="text-sm">{{ o.origin or '-' }} → {{ o.destination or '-' }}</td>
-              <td><span class="status-pill status-{{ o.status }}" data-order-status-for="{{ o.id }}">{{ o.status }}</span></td>
-              <td class="text-sm">{{ o.submission_date|datetimeformat }}</td>
-              <td><a href="{{ url_for('customer_order_details', order_id=o.id) }}" class="btn-outline-cyan px-3 py-1.5 rounded-md text-xs font-semibold">View</a></td>
-            </tr>
-            {% endfor %}
-          </tbody>
-        </table>
-        {% else %}
-          <div class="empty-state">You have not submitted any orders yet. <a href="{{ url_for('customer_home') }}#quote" class="text-cyan-300 hover:underline">Submit your first order</a>.</div>
-        {% endif %}
+      <nav class="flex-1 px-4 space-y-1">
+        <a href="{{ url_for('customer_dashboard') }}#home" class="nav-item flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:bg-slate-700/30 hover:text-slate-100 transition-colors active-nav bg-slate-700/30 text-slate-100" data-section="home"><i class="fa-solid fa-house w-5"></i>Home</a>
+        <a href="{{ url_for('customer_dashboard') }}#place-order" class="nav-item flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:bg-slate-700/30 hover:text-slate-100 transition-colors" data-section="place-order"><i class="fa-solid fa-truck-fast w-5"></i>Place Order</a>
+        <a href="{{ url_for('customer_dashboard') }}#my-orders" class="nav-item flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:bg-slate-700/30 hover:text-slate-100 transition-colors" data-section="my-orders"><i class="fa-solid fa-box-archive w-5"></i>My Orders</a>
+        <button class="nav-item flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:bg-slate-700/30 hover:text-slate-100 transition-colors relative" onclick="switchSection('messages')" data-section="messages"><i class="fa-solid fa-comments w-5"></i>Messages <span id="sidebar-chat-badge" class="ml-auto inline-flex items-center justify-center min-w-[1.1rem] h-5 px-1.5 rounded-full bg-white text-orange-600 text-[10px] font-bold hidden">0</span></button>
+        <a href="{{ url_for('customer_dashboard') }}#notifications" class="nav-item flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:bg-slate-700/30 hover:text-slate-100 transition-colors relative" data-section="notifications"><i class="fa-solid fa-bell w-5"></i>Notifications <span id="sidebar-notif-badge" class="ml-auto inline-flex items-center justify-center min-w-[1.1rem] h-5 px-1.5 rounded-full bg-orange-500 text-white text-[10px] font-bold hidden">0</span></a>
+        <a href="{{ url_for('customer_dashboard') }}#account" class="nav-item flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:bg-slate-700/30 hover:text-slate-100 transition-colors" data-section="account"><i class="fa-solid fa-user w-5"></i>My Account</a>
+      </nav>
+      <div class="px-6 py-4 border-t border-slate-700/30">
+        <form method="POST" action="{{ url_for('customer_logout') }}" class="w-full">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <button type="submit" class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm text-rose-400 hover:bg-slate-700/30 hover:text-rose-300 transition-colors"><i class="fa-solid fa-right-from-bracket w-5"></i>Logout</button>
+        </form>
+      </div>
+    </aside>
+
+    <!-- Main Content -->
+    <main class="flex-1 min-h-0 overflow-x-hidden">
+      <div class="px-4 sm:px-6 lg:px-8 py-6">
+        <!-- Home Section -->
+        <section id="section-home" class="dashboard-section space-y-6">
+          <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+            <div class="stat-card glow-cyan"><div class="stat-label">Total Orders</div><div class="stat-value">{{ stats.total }}</div></div>
+            <div class="stat-card"><div class="stat-label">Pending</div><div class="stat-value text-amber-300">{{ stats.pending }}</div></div>
+            <div class="stat-card"><div class="stat-label">Approved</div><div class="stat-value text-emerald-300">{{ stats.approved }}</div></div>
+            <div class="stat-card"><div class="stat-label">Rejected</div><div class="stat-value text-rose-300">{{ stats.rejected }}</div></div>
+          </div>
+          <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+            <div class="card">
+              <div class="card-header"><div class="section-title"><i class="fa-solid fa-ship text-cyan-300"></i> Quick Actions</div></div>
+              <div class="card-body grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <a href="#place-order" class="btn-cyan w-full py-3 rounded-lg text-sm font-semibold flex items-center justify-center gap-2" onclick="switchSection('place-order')"><i class="fa-solid fa-truck-fast"></i> Place Order</a>
+                <a href="#my-orders" class="btn-outline-cyan w-full py-3 rounded-lg text-sm font-semibold flex items-center justify-center gap-2" onclick="switchSection('my-orders')"><i class="fa-solid fa-box-archive"></i> My Orders</a>
+                <a href="#messages" class="btn-cyan w-full py-3 rounded-lg text-sm font-semibold flex items-center justify-center gap-2" onclick="switchSection('messages')"><i class="fa-solid fa-comments"></i> Messages</a>
+                <a href="#notifications" class="btn-outline-cyan w-full py-3 rounded-lg text-sm font-semibold flex items-center justify-center gap-2" onclick="switchSection('notifications')"><i class="fa-solid fa-bell"></i> Notifications</a>
+              </div>
+            </div>
+            <div class="lg:col-span-2">
+              <div class="card">
+                <div class="card-header"><div class="section-title"><i class="fa-solid fa-truck text-cyan-300"></i> Recent Orders</div></div>
+                <div class="card-body p-0 overflow-x-auto">
+                  {% if orders %}
+                  <table class="min-w-full">
+                    <thead><tr class="text-xs text-slate-500 border-b border-slate-700/30"><th class="px-4 py-3 text-left">Tracking</th><th class="px-4 py-3 text-left">Service</th><th class="px-4 py-3 text-left">Route</th><th class="px-4 py-3 text-left">Status</th><th class="px-4 py-3 text-left">Submitted</th></tr></thead>
+                    <tbody id="customer-orders-tbody">
+                      {% for o in orders[:5] %}
+                      <tr class="border-b border-slate-700/20 last:border-b-0">
+                        <td class="px-4 py-2 text-sm tracking-mono text-cyan-300">{{ o.tracking_number or '-' }}</td>
+                        <td class="px-4 py-2 text-sm">{{ o.service_required or '-' }}</td>
+                        <td class="px-4 py-2 text-sm">{{ o.origin or '-' }} → {{ o.destination or '-' }}</td>
+                        <td class="px-4 py-2 text-sm"><span class="status-pill status-{{ o.status }}" data-order-status-for="{{ o.id }}">{{ o.status }}</span></td>
+                        <td class="px-4 py-2 text-sm text-slate-400">{{ o.submission_date|datetimeformat }}</td>
+                      </tr>
+                      {% endfor %}
+                    </tbody>
+                  </table>
+                  <div class="mt-3 text-center"><a href="#my-orders" class="text-cyan-300 text-sm hover:underline" onclick="switchSection('my-orders')">View all orders <i class="fa-solid fa-arrow-right ml-1"></i></a></div>
+                  {% else %}
+                  <div class="empty-state p-8 text-center">No orders yet. <button class="text-cyan-300 hover:underline" onclick="switchSection('place-order')">Submit your first order</button>.</div>
+                  {% endif %}
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Place Order Section -->
+        <section id="section-place-order" class="dashboard-section hidden space-y-6">
+          <div class="max-w-2xl">
+            <div class="card">
+              <div class="card-header"><div class="section-title"><i class="fa-solid fa-truck-fast text-cyan-300"></i> Place New Order</div></div>
+              <div class="card-body">
+                <form id="order-form" class="grid grid-cols-1 sm:grid-cols-2 gap-4" novalidate>
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                  <div class="sm:col-span-2">
+                    <label class="block text-xs font-medium text-slate-400 mb-1">Full Name</label>
+                    <input type="text" name="full_name" value="{{ customer.full_name }}" required class="input-field w-full" placeholder="John Doe">
+                  </div>
+                  <div>
+                    <label class="block text-xs font-medium text-slate-400 mb-1">Company Name</label>
+                    <input type="text" name="company_name" value="{{ customer.company_name or '' }}" class="input-field w-full" placeholder="Company (optional)">
+                  </div>
+                  <div class="sm:col-span-2">
+                    <label class="block text-xs font-medium text-slate-400 mb-1">Email</label>
+                    <input type="email" name="email" value="{{ customer.email }}" required class="input-field w-full" placeholder="john@example.com">
+                  </div>
+                  <div>
+                    <label class="block text-xs font-medium text-slate-400 mb-1">Phone</label>
+                    <input type="tel" name="phone" value="{{ customer.phone or '' }}" required class="input-field w-full" placeholder="+63 9xx xxx xxxx">
+                  </div>
+                  <div class="sm:col-span-2">
+                    <label class="block text-xs font-medium text-slate-400 mb-1">Service Required</label>
+                    <select name="service_required" required class="input-field w-full">
+                      <option value="">Select a service</option>
+                      <option value="Domestic Shipping">Domestic Shipping</option>
+                      <option value="International Shipping">International Shipping</option>
+                      <option value="Express Delivery">Express Delivery</option>
+                      <option value="Freight Forwarding">Freight Forwarding</option>
+                      <option value="Warehousing">Warehousing</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="block text-xs font-medium text-slate-400 mb-1">Origin</label>
+                    <input type="text" name="origin" required class="input-field w-full" placeholder="City / Address">
+                  </div>
+                  <div class="sm:col-span-2">
+                    <label class="block text-xs font-medium text-slate-400 mb-1">Destination</label>
+                    <input type="text" name="destination" required class="input-field w-full" placeholder="City / Address">
+                  </div>
+                  <div>
+                    <label class="block text-xs font-medium text-slate-400 mb-1">Cargo Type</label>
+                    <input type="text" name="cargo_type" class="input-field w-full" placeholder="General merchandise">
+                  </div>
+                  <div class="sm:col-span-2">
+                    <label class="block text-xs font-medium text-slate-400 mb-1">Weight / Volume</label>
+                    <input type="text" name="weight" class="input-field w-full" placeholder="e.g. 25 kg / 1 CBM">
+                  </div>
+                  <div class="sm:col-span-2">
+                    <label class="block text-xs font-medium text-slate-400 mb-1">Message / Requirements</label>
+                    <textarea name="message" rows="3" class="input-field w-full" placeholder="Special instructions..."></textarea>
+                  </div>
+                  <div class="sm:col-span-2">
+                    <button type="submit" id="order-submit-btn" class="btn-cyan w-full py-3 rounded-lg font-semibold text-sm flex items-center justify-center gap-2"><i class="fa-solid fa-paper-plane"></i> Submit Order</button>
+                    <div id="order-form-status" class="mt-2 text-xs"></div>
+                  </div>
+                </form>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- My Orders Section -->
+        <section id="section-my-orders" class="dashboard-section hidden space-y-4">
+          <div class="flex items-center justify-between">
+            <div class="section-title"><i class="fa-solid fa-box-archive text-cyan-300"></i> My Orders</div>
+            <button class="btn-cyan px-3 py-1.5 rounded-lg text-sm flex items-center gap-1" onclick="location.reload()"><i class="fa-solid fa-rotate-right text-[10px]"></i> Refresh</button>
+          </div>
+          <div class="card overflow-x-auto">
+            <table class="admin-table min-w-full">
+              <thead><tr class="text-xs text-slate-500 border-b border-slate-700/30"><th class="px-4 py-3 text-left">ID</th><th class="px-4 py-3 text-left">Tracking</th><th class="px-4 py-3 text-left">Service</th><th class="px-4 py-3 text-left">Route</th><th class="px-4 py-3 text-left">Status</th><th class="px-4 py-3 text-left">Submitted</th><th class="px-4 py-3 text-left">Action</th></tr></thead>
+              <tbody id="customer-orders-tbody-full">
+                {% if orders %}
+                {% for o in orders %}
+                <tr class="border-b border-slate-700/20 hover:bg-slate-700/20 last:border-b-0">
+                  <td class="px-4 py-2 text-sm">#{{ o.id }}</td>
+                  <td class="px-4 py-2 text-sm tracking-mono text-cyan-300">{{ o.tracking_number or '-' }}</td>
+                  <td class="px-4 py-2 text-sm">{{ o.service_required or '-' }}</td>
+                  <td class="px-4 py-2 text-sm">{{ o.origin or '-' }} → {{ o.destination or '-' }}</td>
+                  <td class="px-4 py-2 text-sm"><span class="status-pill status-{{ o.status }}" data-order-status-for="{{ o.id }}">{{ o.status }}</span></td>
+                  <td class="px-4 py-2 text-sm text-slate-400">{{ o.submission_date|datetimeformat }}</td>
+                  <td class="px-4 py-2 text-sm"><a href="{{ url_for('customer_order_details', order_id=o.id) }}" class="btn-outline-cyan px-3 py-1 rounded-md text-xs font-semibold">View Details</a></td>
+                </tr>
+                {% endfor %}
+                {% else %}
+                <tr><td class="px-4 py-8 text-center text-slate-400 text-sm" colspan="7">No orders yet. <button class="text-cyan-300 hover:underline" onclick="switchSection('place-order')">Submit your first order</button>.</td></tr>
+                {% endif %}
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- Messages Section (embedded from messages.html) -->
+        <section id="section-messages" class="dashboard-section hidden space-y-4 max-w-4xl mx-auto">
+          <div class="card">
+            <div class="card-header"><div class="section-title"><i class="fa-solid fa-comments text-cyan-300"></i> Messages</div></div>
+            <div class="card-body flex flex-col h-[60vh]">
+              <!-- Conversation List -->
+              <div id="messages-conversation-list" class="flex-1 overflow-y-auto">
+                {% if conversation %}
+                <div class="conversation-item p-4 border border-slate-700/30 rounded-lg bg-[#050814]/40 hover:bg-slate-800/30 cursor-pointer transition-colors mb-3 group" id="conversation-{{ conversation.id }}" onclick="openConversation({{ conversation.id }})">
+                  <div class="flex justify-between items-start">
+                    <div>
+                      <div class="flex items-center gap-2 mb-1">
+                        <span class="text-sm font-semibold text-slate-100">Support Conversation</span>
+                        <span id="conv-unread-{{ conversation.id }}" class="inline-flex items-center justify-center min-w-[1.25rem] h-5 px-1.5 rounded-full bg-orange-500 text-white text-[10px] font-bold {{ 'hidden' if (conversation.unread_count or 0) == 0 else 'inline-flex' }}">{{ conversation.unread_count or 0 }}</span>
+                      </div>
+                      <div class="text-sm text-slate-400 mb-2">{{ conversation.last_body or 'No messages yet' }}</div>
+                      <div class="text-xs text-slate-500">{{ conversation.last_message_at or conversation.updated_at or conversation.created_at }}</div>
+                    </div>
+                    <div class="text-right">
+                      <div class="text-xs font-medium text-cyan-400">Open</div>
+                    </div>
+                  </div>
+                </div>
+                {% else %}
+                <div class="empty-state py-8 text-center"><i class="fa-solid fa-inbox text-slate-600 text-2xl mb-3"></i><p class="text-slate-400 text-sm">No conversations yet. Start a new conversation from Live Chat.</p></div>
+                {% endif %}
+              </div>
+              <!-- Message History View -->
+              <div id="messages-history-view" class="hidden flex-1 flex-col">
+                <div class="flex justify-between items-center mb-3 border-b border-slate-700/30 pb-2">
+                  <button onclick="backToConversationList()" class="btn-outline-cyan px-3 py-1.5 rounded-lg text-sm flex items-center gap-2"><i class="fa-solid fa-arrow-left text-[10px]"></i> Back to Inbox</button>
+                  <div class="text-sm font-semibold text-slate-100">Conversation History</div>
+                </div>
+                <div id="messages-history-container" class="flex-1 overflow-y-auto space-y-3 pr-1 h-[45vh]" data-conversation-id="{{ conversation.id if conversation else 0 }}">
+                  {% for m in messages %}
+                  <div class="flex {{ 'justify-end' if m.sender_role=='customer' else 'justify-start' }}" data-message-id="{{ m.id }}">
+                    <div class="max-w-[80%] rounded-xl px-4 py-2 border {{ 'bg-cyan-600/20 border-cyan-400/30 text-cyan-50' if m.sender_role=='customer' else 'bg-slate-800/60 border-slate-600/40 text-slate-100' }}">
+                      <div class="text-[11px] uppercase tracking-wide opacity-70 mb-1">{{ 'You' if m.sender_role=='customer' else 'Nisanho Admin' }}</div>
+                      <div class="whitespace-pre-wrap break-words text-sm">{{ m.body }}</div>
+                      <div class="text-[10px] opacity-60 mt-1">{{ m.created_at|datetimeformat }}</div>
+                    </div>
+                  </div>
+                  {% else %}
+                  <div class="empty-state" id="messages-history-empty">No messages yet. Start a new conversation from Live Chat.</div>
+                  {% endfor %}
+                </div>
+                <!-- Reply Form -->
+                <form id="messages-reply-form" class="mt-3 flex gap-2 items-end border-t border-slate-700/40 pt-3" action="/api/customer/conversations/{{ conversation.id if conversation else 0 }}/messages" method="POST">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                  <input type="hidden" name="conversation_id" value="{{ conversation.id if conversation else 0 }}">
+                  <textarea id="messages-reply-input" class="input-field min-h-[44px] max-h-32" rows="2" placeholder="Type your reply..." required></textarea>
+                  <button type="submit" class="btn-cyan px-4 py-2.5 rounded-lg font-semibold h-[44px]"><i class="fa-solid fa-paper-plane"></i></button>
+                </form>
+                <div id="messages-send-status" class="mt-2 text-xs"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Notifications Section -->
+        <section id="section-notifications" class="dashboard-section hidden max-w-2xl space-y-4">
+          <div class="section-title"><i class="fa-solid fa-bell text-cyan-300"></i> Notifications</div>
+          <div class="card">
+            <div class="card-body">
+              <div class="flex justify-between items-center mb-3">
+                <button id="notif-mark-all-read-page" class="text-xs text-cyan-400 hover:text-cyan-300">Mark all read</button>
+                <span id="notif-uncount" class="text-xs text-slate-400">0 unread</span>
+              </div>
+              <div id="notifications-list-page" class="divide-y divide-slate-700/30">
+                <div class="px-4 py-6 text-center text-slate-500 text-sm">Loading notifications...</div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- My Account Section -->
+        <section id="section-account" class="dashboard-section hidden max-w-lg space-y-6">
+          <div class="card">
+            <div class="card-header"><div class="section-title"><i class="fa-solid fa-user text-cyan-300"></i> My Account</div></div>
+            <div class="card-body">
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-6">
+                <div class="flex flex-col items-center">
+                  <img src="{{ url_for('static', filename='images/nisanho-logo.jpg') }}" alt="Profile" class="w-24 h-24 rounded-full object-cover border border-orange-500/30 bg-white mb-4">
+                  <div class="font-semibold text-slate-100 text-base">{{ customer.full_name }}</div>
+                  <div class="text-[10px] text-slate-400 uppercase tracking-wider">Customer</div>
+                </div>
+                <div class="space-y-3">
+                  <div class="bg-slate-700/30 rounded-lg p-3">
+                    <div class="text-xs font-medium text-slate-400 uppercase tracking-wider mb-1">Full Name</div>
+                    <div class="text-sm text-slate-100">{{ customer.full_name }}</div>
+                  </div>
+                  <div class="bg-slate-700/30 rounded-lg p-3">
+                    <div class="text-xs font-medium text-slate-400 uppercase tracking-wider mb-1">Company</div>
+                    <div class="text-sm text-slate-100">{{ customer.company_name or '-' }}</div>
+                  </div>
+                  <div class="bg-slate-700/30 rounded-lg p-3">
+                    <div class="text-xs font-medium text-slate-400 uppercase tracking-wider mb-1">Email</div>
+                    <div class="text-sm text-slate-100 truncate">{{ customer.email }}</div>
+                  </div>
+                  <div class="bg-slate-700/30 rounded-lg p-3">
+                    <div class="text-xs font-medium text-slate-400 uppercase tracking-wider mb-1">Phone</div>
+                    <div class="text-sm text-slate-100">{{ customer.phone or '-' }}</div>
+                  </div>
+                  <div class="bg-slate-700/30 rounded-lg p-3">
+                    <div class="text-xs font-medium text-slate-400 uppercase tracking-wider mb-1">Member Since</div>
+                    <div class="text-sm text-slate-100">{{ customer.created_at|datetimeformat }}</div>
+                  </div>
+                </div>
+              </div>
+              <div class="pt-4 border-t border-slate-700/30">
+                <form method="POST" action="{{ url_for('customer_logout') }}" class="w-full">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                  <button type="submit" class="w-full btn-outline-cyan py-3 rounded-lg font-semibold text-sm flex items-center justify-center gap-2"><i class="fa-solid fa-right-from-bracket"></i> Secure Logout</button>
+                </form>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Mobile Bottom Navigation -->
+        <nav class="lg:hidden fixed bottom-0 left-0 right-0 h-14 border-t border-slate-700/30 bg-[#000624]/90 backdrop-blur-xl z-40 flex items-center justify-around px-2">
+          <a href="#home" class="flex flex-col items-center gap-1 text-xs text-cyan-400 active-nav" onclick="switchSection('home')" data-section="home"><i class="fa-solid fa-house text-[12px]"></i><span>Home</span></a>
+          <a href="#place-order" class="flex flex-col items-center gap-1 text-xs text-slate-400 hover:text-slate-100 transition-colors" onclick="switchSection('place-order')" data-section="place-order"><i class="fa-solid fa-truck-fast text-[12px]"></i><span>Order</span></a>
+          <a href="#my-orders" class="flex flex-col items-center gap-1 text-xs text-slate-400 hover:text-slate-100 transition-colors" onclick="switchSection('my-orders')" data-section="my-orders"><i class="fa-solid fa-box-archive text-[12px]"></i><span>Orders</span></a>
+          <a href="#messages" class="flex flex-col items-center gap-1 text-xs text-slate-400 hover:text-slate-100 transition-colors relative" onclick="switchSection('messages')" data-section="messages"><i class="fa-solid fa-comments text-[12px]"></i><span>Messages</span><span id="mobile-chat-badge" class="absolute top-1 right-1 inline-flex items-center justify-center min-w-[1rem] h-4 px-1 rounded-full bg-orange-500 text-white text-[8px] font-bold hidden">0</span></a>
+          <a href="#notifications" class="flex flex-col items-center gap-1 text-xs text-slate-400 hover:text-slate-100 transition-colors relative" onclick="switchSection('notifications')" data-section="notifications"><i class="fa-solid fa-bell text-[12px]"></i><span>Notif</span><span id="mobile-notif-badge" class="absolute top-1 right-1 inline-flex items-center justify-center min-w-[1rem] h-4 px-1 rounded-full bg-orange-500 text-white text-[8px] font-bold hidden">0</span></a>
+          <a href="#account" class="flex flex-col items-center gap-1 text-xs text-slate-400 hover:text-slate-100 transition-colors" onclick="switchSection('account')" data-section="account"><i class="fa-solid fa-user text-[12px]"></i><span>Account</span></a>
+        </nav>
+      </div>
+    </main>
+  </div>
+
+  <!-- Mobile Navigation Overlay -->
+  <div id="mobile-nav-overlay" class="fixed inset-0 bg-black/80 z-50 hidden flex flex-col" onclick="toggleMobileNav()">
+    <div class="bg-[#000624] w-80 shadow-2xl border-r border-slate-700/40 transform translate-x-full transition-transform duration-300" id="mobile-nav-panel">
+      <div class="px-6 py-5 flex justify-between items-center border-b border-slate-700/30">
+        <button onclick="toggleMobileNav()" class="text-slate-400 hover:text-slate-100"><i class="fa-solid fa-times text-lg"></i></button>
+        <div class="font-heading font-extrabold text-orange-50 text-sm tracking-tight">Nisanho</div>
+      </div>
+      <nav class="px-6 py-6 space-y-2">
+        <button class="nav-item-mobile flex items-center gap-3 px-3 py-2.5 rounded-lg bg-slate-700/30 text-slate-100 text-sm" onclick="switchSection('home'); toggleMobileNav()" data-section="home"><i class="fa-solid fa-house w-5"></i>Home</button>
+        <button class="nav-item-mobile flex items-center gap-3 px-3 py-2.5 rounded-lg text-slate-300 hover:bg-slate-700/30 hover:text-slate-100 transition-colors text-sm" onclick="switchSection('place-order'); toggleMobileNav()" data-section="place-order"><i class="fa-solid fa-truck-fast w-5"></i>Place Order</button>
+        <button class="nav-item-mobile flex items-center gap-3 px-3 py-2.5 rounded-lg text-slate-300 hover:bg-slate-700/30 hover:text-slate-100 transition-colors text-sm" onclick="switchSection('my-orders'); toggleMobileNav()" data-section="my-orders"><i class="fa-solid fa-box-archive w-5"></i>My Orders</button>
+        <button class="nav-item-mobile flex items-center gap-3 px-3 py-2.5 rounded-lg text-slate-300 hover:bg-slate-700/30 hover:text-slate-100 transition-colors text-sm" onclick="switchSection('messages'); toggleMobileNav()" data-section="messages"><i class="fa-solid fa-comments w-5"></i>Messages</button>
+        <button class="nav-item-mobile flex items-center gap-3 px-3 py-2.5 rounded-lg text-slate-300 hover:bg-slate-700/30 hover:text-slate-100 transition-colors text-sm" onclick="switchSection('notifications'); toggleMobileNav()" data-section="notifications"><i class="fa-solid fa-bell w-5"></i>Notifications</button>
+        <button class="nav-item-mobile flex items-center gap-3 px-3 py-2.5 rounded-lg text-slate-300 hover:bg-slate-700/30 hover:text-slate-100 transition-colors text-sm" onclick="switchSection('account'); toggleMobileNav()" data-section="account"><i class="fa-solid fa-user w-5"></i>My Account</button>
+      </nav>
+      <div class="px-6 py-4 border-t border-slate-700/30 mt-auto">
+        <form method="POST" action="{{ url_for('customer_logout') }}" class="w-full">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <button type="submit" class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm text-rose-400 hover:bg-slate-700/30 hover:text-rose-300 transition-colors"><i class="fa-solid fa-right-from-bracket w-5"></i>Logout</button>
+        </form>
       </div>
     </div>
   </div>
-</div>
+
+  <script>
+  // Section switching
+  function switchSection(sectionName) {
+    document.querySelectorAll('.dashboard-section').forEach(s => s.classList.add('hidden'));
+    const target = document.getElementById('section-' + sectionName);
+    if (target) target.classList.remove('hidden');
+
+    // Update sidebar active state
+    document.querySelectorAll('.nav-item').forEach(n => {
+      n.classList.remove('bg-slate-700/30', 'text-slate-100');
+      n.classList.add('text-slate-300');
+    });
+    document.querySelectorAll('.nav-item-mobile').forEach(n => {
+      n.classList.remove('bg-slate-700/30', 'text-slate-100');
+      n.classList.add('text-slate-300');
+    });
+
+    const activeDesktop = document.querySelector('.nav-item[data-section="' + sectionName + '"]');
+    const activeMobile = document.querySelector('.nav-item-mobile[data-section="' + sectionName + '"]');
+    if (activeDesktop) {
+      activeDesktop.classList.remove('text-slate-300');
+      activeDesktop.classList.add('bg-slate-700/30', 'text-slate-100');
+    }
+    if (activeMobile) {
+      activeMobile.classList.remove('text-slate-300');
+      activeMobile.classList.add('bg-slate-700/30', 'text-slate-100');
+    }
+
+    // Close mobile nav if open
+    const overlay = document.getElementById('mobile-nav-overlay');
+    if (overlay && !overlay.classList.contains('hidden')) toggleMobileNav();
+
+    // Scroll to top
+    window.scrollTo(0, 0);
+
+    // Initialize section-specific behavior
+    if (sectionName === 'notifications') loadNotificationsPage();
+    if (sectionName === 'messages' && typeof loadCustomerConversations === 'function') loadCustomerConversations();
+  }
+
+  function toggleMobileNav() {
+    const overlay = document.getElementById('mobile-nav-overlay');
+    const panel = document.getElementById('mobile-nav-panel');
+    if (overlay.classList.contains('hidden')) {
+      overlay.classList.remove('hidden');
+      setTimeout(() => panel.classList.remove('translate-x-full'), 10);
+    } else {
+      panel.classList.add('translate-x-full');
+      setTimeout(() => overlay.classList.add('hidden'), 300);
+    }
+  }
+
+  function toggleAccountMenu() {
+    const menu = document.getElementById('account-menu');
+    if (menu) menu.classList.toggle('hidden');
+  }
+  document.addEventListener('click', function(e) {
+    const menu = document.getElementById('account-menu');
+    const btn = document.querySelector('img[alt="Account"]');
+    if (menu && btn && !menu.contains(e.target) && !btn.contains(e.target)) menu.classList.add('hidden');
+  });
+
+  // Badge sync helper
+  function updateAllBadges(chatCount, notifCount) {
+    [document.getElementById('customer-chat-badge'), document.getElementById('sidebar-chat-badge'), document.getElementById('mobile-chat-badge')].forEach(el => {
+      if (el) { el.textContent = chatCount; el.classList.toggle('hidden', !chatCount); }
+    });
+    [document.getElementById('customer-notification-badge'), document.getElementById('sidebar-notif-badge'), document.getElementById('mobile-notif-badge')].forEach(el => {
+      if (el) { el.textContent = notifCount; el.classList.toggle('hidden', !notifCount); }
+    });
+  }
+
+  // Notifications page loader
+  async function loadNotificationsPage() {
+    const list = document.getElementById('notifications-list-page');
+    const countEl = document.getElementById('notif-uncount');
+    if (!list) return;
+    try {
+      const r = await fetch('/api/customer/notifications', { headers: { 'Accept': 'application/json' } });
+      const d = await r.json();
+      if (!d || !d.ok) throw new Error('failed');
+      const notifs = d.notifications || [];
+      const unread = notifs.filter(n => !n.is_read).length;
+      if (countEl) countEl.textContent = unread + ' unread';
+      if (notifs.length === 0) {
+        list.innerHTML = '<div class="px-4 py-8 text-center text-slate-500 text-sm">No notifications</div>';
+        return;
+      }
+      list.innerHTML = notifs.map(n => {
+        const isUnread = !n.is_read;
+        const date = n.created_at ? new Date(n.created_at).toLocaleString() : '';
+        const preview = (n.notification_content || '').length > 100 ? (n.notification_content || '').substring(0, 100) + '…' : (n.notification_content || '');
+        return `
+          <div class="notification-item p-4 ${isUnread ? 'bg-slate-700/30 border-l-2 border-l-cyan-400' : 'bg-transparent'} border-b border-slate-700/30 last:border-b-0 cursor-pointer hover:bg-slate-700/20 transition-colors" onclick="window.openCustomerNotification(${n.id})">
+            <div class="flex justify-between items-start gap-2">
+              <div class="flex-1 min-w-0">
+                <div class="flex items-baseline gap-2">
+                  <div class="text-sm font-semibold text-slate-100 truncate">${n.notification_type || 'Notification'}</div>
+                  <div class="text-[10px] text-slate-500">${date}</div>
+                </div>
+                <div class="text-sm text-slate-400 mt-1 truncate whitespace-pre-wrap">${preview}</div>
+              </div>
+              ${isUnread ? '<div class="w-2 h-2 rounded-full bg-orange-500 flex-shrink-0"></div>' : ''}
+            </div>
+          </div>
+        `;
+      }).join('');
+    } catch (e) {
+      list.innerHTML = '<div class="px-4 py-8 text-center text-rose-400 text-sm">Unable to load notifications.</div>';
+    }
+  }
+
+  // Wire up place order form via AJAX
+  (function() {
+    const form = document.getElementById('order-form');
+    const statusEl = document.getElementById('order-form-status');
+    const submitBtn = document.getElementById('order-submit-btn');
+    if (!form || !statusEl) return;
+    let sending = false;
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (sending) return;
+      sending = true;
+      statusEl.textContent = '';
+      submitBtn.disabled = true;
+      submitBtn.innerHTML = '<i class="fa-solid fa-circle-notch fa-spin"></i> Submitting…';
+      const formData = new FormData(form);
+      const data = {};
+      formData.forEach((v, k) => data[k] = v);
+      try {
+        const r = await fetch('/api/orders', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Accept': 'application/json', 'X-CSRFToken': document.querySelector('meta[name="csrf-token"]').content },
+          body: JSON.stringify(data)
+        });
+        const d = await r.json();
+        if (d && d.ok) {
+          statusEl.textContent = 'Order submitted successfully! Tracking: ' + (d.tracking_number || '');
+          statusEl.className = 'mt-2 text-xs text-emerald-400';
+          form.reset();
+          setTimeout(() => switchSection('my-orders'), 1500);
+        } else {
+          statusEl.textContent = (d && d.error) || 'Failed to submit order.';
+          statusEl.className = 'mt-2 text-xs text-rose-400';
+        }
+      } catch (err) {
+        statusEl.textContent = 'Failed to submit order. Check your connection.';
+        statusEl.className = 'mt-2 text-xs text-rose-400';
+      } finally {
+        sending = false;
+        submitBtn.disabled = false;
+        submitBtn.innerHTML = '<i class="fa-solid fa-paper-plane"></i> Submit Order';
+      }
+    });
+  })();
+
+  // Sync badges from existing realtime.js refreshUnread when available
+  const _origRefreshUnread = window.refreshUnread;
+  window.refreshUnread = function() {
+    if (typeof _origRefreshUnread === 'function') _origRefreshUnread();
+    // Badges are updated by realtime.js directly on the DOM elements we mirror.
+  };
+
+  // Embedded Messages tab switching
+  window.switchTab = function(tabName) {
+    const messagesTab = document.getElementById('tab-messages');
+    const liveChatTab = document.getElementById('tab-live-chat');
+    const messagesPanel = document.getElementById('messages-tab-panel');
+    const liveChatPanel = document.getElementById('live-chat-tab-panel');
+
+    if (!messagesTab || !liveChatTab || !messagesPanel || !liveChatPanel) return;
+
+    if (tabName === 'messages') {
+      messagesTab.classList.remove('text-slate-400', 'bg-transparent', 'border-transparent');
+      messagesTab.classList.add('text-cyan-400', 'bg-cyan-500/10', 'border-b-2', 'border-cyan-400');
+      messagesTab.setAttribute('aria-selected', 'true');
+      liveChatTab.classList.remove('text-cyan-400', 'bg-cyan-500/10', 'border-b-2', 'border-cyan-400');
+      liveChatTab.classList.add('text-slate-400', 'bg-transparent', 'border-transparent');
+      liveChatTab.setAttribute('aria-selected', 'false');
+      messagesPanel.style.display = 'block';
+      liveChatPanel.style.display = 'none';
+      if (typeof refreshUnread === 'function') refreshUnread();
+      if (typeof loadCustomerConversations === 'function') loadCustomerConversations();
+    } else {
+      liveChatTab.classList.remove('text-slate-400', 'bg-cyan-500/10', 'border-b-2', 'border-cyan-400');
+      liveChatTab.classList.add('text-slate-400', 'bg-transparent', 'border-transparent');
+      liveChatTab.setAttribute('aria-selected', 'true');
+      messagesTab.classList.remove('text-cyan-400', 'bg-cyan-500/10', 'border-b-2', 'border-cyan-400');
+      messagesTab.classList.add('text-slate-400', 'bg-transparent', 'border-transparent');
+      messagesTab.setAttribute('aria-selected', 'false');
+      messagesPanel.style.display = 'none';
+      liveChatPanel.style.display = 'block';
+    }
+  };
+
+  window.openConversation = function(convId) {
+    fetch('/api/customer/conversations/' + convId + '/messages', {
+      headers: { 'Accept': 'application/json' }
+    })
+    .then(r => r.json())
+    .then(d => {
+      if (d && d.ok) {
+        const messagesPanel = document.getElementById('messages-tab-panel');
+        const historyView = document.getElementById('messages-history-view');
+        const listView = document.getElementById('messages-conversation-list');
+
+        listView.style.display = 'none';
+        historyView.classList.remove('hidden');
+
+        const container = document.getElementById('messages-history-container');
+        container.innerHTML = '';
+        container.setAttribute('data-conversation-id', convId);
+
+        if (d.messages && d.messages.length) {
+          d.messages.forEach(m => {
+            const div = document.createElement('div');
+            const mine = m.sender_role === 'customer';
+            const who = mine ? 'You' : 'Nisanho Admin';
+            const cls = mine ? 'justify-end' : 'justify-start';
+            const bg = mine ? 'bg-cyan-600/20 border-cyan-400/30 text-cyan-50' : 'bg-slate-800/60 border-slate-600/40 text-slate-100';
+            div.className = 'flex ' + cls;
+            div.dataset.messageId = m.id;
+            div.innerHTML = '<div class="max-w-[80%] rounded-xl px-4 py-2 border ' + bg + '">' +
+              '<div class="text-[11px] uppercase tracking-wide opacity-70 mb-1">' + who + '</div>' +
+              '<div class="whitespace-pre-wrap break-words text-sm">' + (m.body || '') + '</div>' +
+              '<div class="text-[10px] opacity-60 mt-1">' + (m.created_at || '') + '</div>' +
+              '</div>';
+            container.appendChild(div);
+          });
+          container.scrollTop = container.scrollHeight;
+        } else {
+          container.innerHTML = '<div class="empty-state">No messages yet.</div>';
+        }
+
+        const form = document.getElementById('messages-reply-form');
+        if (form) form.action = '/api/customer/conversations/' + convId + '/messages';
+        const input = document.getElementById('messages-reply-input');
+        if (input) input.focus();
+      }
+    })
+    .catch(() => {
+      const container = document.getElementById('messages-history-container');
+      if (container) {
+        container.innerHTML = '<div class="empty-state text-rose-400">Unable to load conversation. Please try again.</div>';
+      }
+    });
+  };
+
+  window.backToConversationList = function() {
+    document.getElementById('messages-conversation-list').style.display = 'block';
+    document.getElementById('messages-history-view').classList.add('hidden');
+  };
+
+  // Embedded messages reply form handler (AJAX)
+  (function() {
+    const form = document.getElementById('messages-reply-form');
+    const input = document.getElementById('messages-reply-input');
+    const statusEl = document.getElementById('messages-send-status');
+    const submitBtn = form ? form.querySelector('button[type="submit"]') : null;
+    const meta = document.querySelector('meta[name="csrf-token"]');
+    const csrf = meta ? meta.content : '';
+    let sending = false;
+
+    if (!form || !input) return;
+
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey && !sending) {
+        e.preventDefault();
+        form.requestSubmit ? form.requestSubmit() : form.dispatchEvent(new Event('submit', { cancelable: true }));
+      }
+    });
+
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (sending) return;
+      const body = (input.value || '').trim();
+      if (!body) return;
+      const url = form.action;
+      sending = true;
+      form.setAttribute('data-sending', 'true');
+      if (submitBtn) { submitBtn.disabled = true; submitBtn.innerHTML = '<i class="fa-solid fa-paper-plane mr-2"></i>Sending…'; }
+      statusEl.textContent = '';
+      statusEl.className = 'mt-2 text-xs';
+      try {
+        const r = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf, 'Accept': 'application/json' },
+          body: JSON.stringify({ body })
+        });
+        if (!r.ok) {
+          let msg = 'Failed to send message.';
+          if (r.status === 400) msg = 'Invalid request. Please check your message and try again.';
+          else if (r.status === 401) msg = 'Session expired. Please reload this page and try again.';
+          else if (r.status === 403) msg = 'Access denied. Please reload this page and try again.';
+          else if (r.status === 404) msg = 'Conversation not found. Please start a new conversation.';
+          else if (r.status === 503) msg = 'Service temporarily unavailable. Please try again shortly.';
+          else if (r.status >= 500) msg = 'Server error. Please try again later.';
+          statusEl.textContent = msg;
+          statusEl.className = 'mt-2 text-xs text-rose-400';
+          return;
+        }
+        let d;
+        try { d = await r.json(); } catch (jsonErr) {
+          statusEl.textContent = 'Invalid server response. Please try again.';
+          statusEl.className = 'mt-2 text-xs text-rose-400';
+          return;
+        }
+        if (d && d.ok && d.message) {
+          input.value = '';
+          statusEl.textContent = 'Message sent.';
+          statusEl.className = 'mt-2 text-xs text-emerald-400';
+          const container = document.getElementById('messages-history-container');
+          if (container && !container.classList.contains('hidden')) {
+            const div = document.createElement('div');
+            div.className = 'flex justify-end';
+            div.dataset.messageId = d.message.id;
+            div.innerHTML = '<div class="max-w-[80%] rounded-xl px-4 py-2 border bg-cyan-600/20 border-cyan-400/30 text-cyan-50">' +
+              '<div class="text-[11px] uppercase tracking-wide opacity-70 mb-1">You</div>' +
+              '<div class="whitespace-pre-wrap break-words text-sm">' + (d.message.body || '') + '</div>' +
+              '<div class="text-[10px] opacity-60 mt-1">' + (d.message.created_at || '') + '</div>' +
+              '</div>';
+            container.appendChild(div);
+            container.scrollTop = container.scrollHeight;
+          }
+        } else {
+          statusEl.textContent = (d && d.error) || 'Failed to send message.';
+          statusEl.className = 'mt-2 text-xs text-rose-400';
+        }
+      } catch (err) {
+        statusEl.textContent = 'Failed to send message. Check your connection and try again — your text is kept.';
+        statusEl.className = 'mt-2 text-xs text-rose-400';
+      } finally {
+        sending = false;
+        form.removeAttribute('data-sending');
+        if (submitBtn) { submitBtn.disabled = false; submitBtn.innerHTML = '<i class="fa-solid fa-paper-plane"></i>'; }
+        input.focus();
+      }
+    });
+  })();
+  </script>
 {% endblock %}

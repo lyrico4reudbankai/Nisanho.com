@@ -437,3 +437,85 @@ body.customer-site {
     gap: 1rem;
   }
 }
+
+/* ===== Unified Customer Dashboard ===== */
+.nav-item,
+.nav-item-mobile {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.65rem 0.9rem;
+  border-radius: 10px;
+  color: #b6c8e3;
+  text-decoration: none;
+  border: 1px solid transparent;
+  transition: 0.2s;
+}
+
+.nav-item:hover,
+.nav-item-mobile:hover {
+  color: #ffb17e;
+  background: rgba(238, 109, 31, 0.08);
+  border-color: rgba(238, 109, 31, 0.2);
+}
+
+.nav-item.active-nav,
+.nav-item-mobile.active-nav {
+  color: #ff9a5c !important;
+  background: rgba(238, 109, 31, 0.12) !important;
+  border-color: rgba(238, 109, 31, 0.3) !important;
+  box-shadow: 0 0 18px rgba(238, 109, 31, 0.12);
+}
+
+.stat-card.glow-cyan {
+  box-shadow: 0 0 0 1px rgba(238, 109, 31, 0.16), 0 0 30px rgba(238, 109, 31, 0.13);
+}
+
+.dashboard-section {
+  display: none;
+}
+
+.dashboard-section:not(.hidden) {
+  display: block;
+}
+
+.mobile-nav-panel {
+  width: 100%;
+  max-width: 280px;
+}
+
+.notification-item {
+  transition: 0.15s;
+}
+
+.status-pill[data-order-status-for] {
+  cursor: default;
+}
+
+#account-menu {
+  animation: fadeIn 0.15s ease;
+}
+
+@keyframes fadeIn {
+  from { opacity: 0; transform: translateY(-4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+/* Ensure messages embedded in dashboard use portal-appropriate sizing */
+#section-messages .card {
+  height: 100%;
+}
+
+#section-messages #messages-history-container {
+  height: 40vh;
+}
+
+/* Responsive refinements */
+@media (max-width: 768px) {
+  .stat-value {
+    font-size: 1.4rem;
+  }
+  #section-messages #messages-history-container {
+    height: 35vh;
+  }
+}
