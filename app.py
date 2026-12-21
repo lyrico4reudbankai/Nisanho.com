@@ -4055,7 +4055,7 @@ def list_conversations_for_customer(customer_id: int):
         _translate_query(
             """
             SELECT c.id, c.customer_id, c.created_at, c.updated_at, c.last_message_at,
-                   (SELECT COUNT(1) FROM dbo.chat_messages m WHERE m.conversation_id=c.id AND m.sender_role='admin' AND m.is_read=0) AS unread_count,
+                   (SELECT COUNT(1) FROM dbo.chat_messages m WHERE m.conversation_id=c.id AND m.sender_role='admin' AND m.is_read=FALSE) AS unread_count,
                    (SELECT m.body FROM dbo.chat_messages m WHERE m.conversation_id=c.id ORDER BY m.created_at DESC, m.id DESC LIMIT 1) AS last_body,
                    (SELECT m.created_at FROM dbo.chat_messages m WHERE m.conversation_id=c.id ORDER BY m.created_at DESC, m.id DESC LIMIT 1) AS last_message_at,
                    (SELECT m.sender_role FROM dbo.chat_messages m WHERE m.conversation_id=c.id ORDER BY m.created_at DESC, m.id DESC LIMIT 1) AS last_sender_role,

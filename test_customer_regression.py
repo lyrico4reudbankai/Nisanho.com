@@ -2548,6 +2548,79 @@ def test_aw_customer_reply_uses_json_body_and_csrf_header():
           f"messages={messages}")
 
 
+# ---------------------------------------------------------------------------
+# Scenario AX — Customer inbox returns correct unread count and latest body
+# ---------------------------------------------------------------------------
+def test_ax_customer_inbox_returns_unread_and_latest_body():
+    print("\n=== Scenario AX: Customer inbox returns unread count and latest body ===")
+    client = te.setup_test_client()
+    email = te.unique_email("custAX")
+    te.register_customer(client, email)
+    te.login_customer(client, email)
+
+    with client.session_transaction() as sess:
+        csrf_token = sess.get('csrf_token')
+        customer_id = sess.get('customer_id')
+
+    resp = client.post('/api/chat/customer/messages', json={
+        'body': 'AX customer body',
+        'csrf_token': csrf_token,
+    }, follow_redirects=False)
+    check("Customer message sent", resp.status_code == 200 and resp.get_json().get('ok'),
+          f"status={resp.status_code}")
+    conversation_id = resp.get_json().get('conversation_id')
+    check("Conversation ID", conversation_id is not None)
+
+    admin = te.setup_test_client()
+    te.setup_test_admin()
+    te.login_admin(admin, te.TEST_ADMIN_EMAIL, te.TEST_ADMIN_PASSWORD)
+    with admin.session_transaction() as sess:
+        admin_csrf = sess.get('csrf_token')
+    resp = admin.post(
+        f'/api/chat/admin/conversations/{conversation_id}/messages',
+        json={'body': 'AX admin reply', 'csrf_token': admin_csrf},
+        follow_redirects=False,
+    )
+    check("Admin reply accepted", resp.status_code == 200 and resp.get_json().get('ok'),
+          f"status={resp.status_code}")
+
+    resp = client.get('/api/customer/conversations', follow_redirects=False)
+    check("Inbox API returns 200", resp.status_code == 200, f"status={resp.status_code}")
+    data = resp.get_json() or {}
+    check("Inbox API returns ok", data.get('ok') is True, f"data={data}")
+    conversations = data.get('conversations') or []
+    check("Inbox API returns the customer conversation",
+          any(c.get('id') == conversation_id for c in conversations),
+          f"conversations={conversations}")
+    conv = next((c for c in conversations if c.get('id') == conversation_id), {})
+    check("Inbox API last_body is latest admin reply",
+          conv.get('last_body') == 'AX admin reply',
+          f"last_body={conv.get('last_body')!r}")
+    check("Inbox API unread_count counts unread admin reply",
+          int(conv.get('unread_count') or 0) >= 1,
+          f"unread_count={conv.get('unread_count')}")
+
+
+# ---------------------------------------------------------------------------
+# Scenario AY — Customer inbox SQL uses a boolean literal (PostgreSQL-safe)
+# ---------------------------------------------------------------------------
+def test_ay_customer_inbox_query_uses_boolean_literal():
+    print("\n=== Scenario AY: Customer inbox query uses boolean literal (PG-safe) ===")
+    import inspect
+    from app import list_conversations_for_customer
+    source = inspect.getsource(list_conversations_for_customer)
+    # PostgreSQL stores chat_messages.is_read as BOOLEAN. Comparing it to
+    # integer 0 ("is_read=0") fails with "operator does not exist: boolean =
+    # integer". The customer inbox query must use the boolean literal FALSE
+    # (which is also valid on SQLite/MariaDB) instead of 0.
+    check("Customer inbox source uses boolean FALSE for is_read",
+          "is_read=FALSE" in source or "is_read = FALSE" in source,
+          f"source: {source[:160]}")
+    check("Customer inbox source does not compare is_read to integer 0",
+          "is_read=0" not in source and "is_read = 0" not in source,
+          f"source: {source[:160]}")
+
+
 def run_all_tests():
 
     # Stop any leftover email worker from a previous test run to avoid DB locks
@@ -2610,6 +2683,8 @@ def run_all_tests():
     test_au_customer_messages_page_renders_latest_inbox_message()
     test_av_live_chat_form_and_active_conversation_wiring()
     test_aw_customer_reply_uses_json_body_and_csrf_header()
+    test_ax_customer_inbox_returns_unread_and_latest_body()
+    test_ay_customer_inbox_query_uses_boolean_literal()
 
     print("\n" + "=" * 60)
     print(f"CUSTOMER REGRESSION RESULTS: {passed} PASSED, {failed} FAILED")
