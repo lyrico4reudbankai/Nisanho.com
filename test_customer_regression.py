@@ -2812,6 +2812,63 @@ def test_bj_authenticated_order_preserves_selected_service():
           f"missing order_id: {data}")
 
 
+def test_bk_dashboard_form_field_names_match_backend():
+    print("\n=== Scenario BK: Dashboard form field names match backend keys ===")
+    client = te.setup_test_client()
+    email = te.unique_email("custBK")
+    te.register_customer(client, email)
+    te.login_customer(client, email)
+
+    with client.session_transaction() as sess:
+        customer_id = sess.get('customer_id')
+        csrf_token = sess.get('csrf_token')
+    check("Customer logged in", customer_id is not None)
+
+    # Submit with camelCase keys (matching the fixed dashboard form)
+    resp = client.post('/api/orders', json={
+        'fullName': 'Test Customer',
+        'companyName': 'Test Co',
+        'email': email,
+        'phone': '+639171234567',
+        'service': 'Air Freight',
+        'shippingMethod': 'Air',
+        'origin': 'Davao City',
+        'destination': 'Japan',
+        'cargoType': 'Can Goods',
+        'weight': '500',
+        'message': 'Be careful of this',
+    }, headers={'X-CSRFToken': csrf_token}, follow_redirects=False)
+    check("Dashboard-form-compatible payload accepted with 201",
+          resp.status_code == 201,
+          f"status={resp.status_code}")
+    data = resp.get_json()
+    check("Order created successfully", data and data.get('ok') is True,
+          f"body={resp.get_data(as_text=True)[:200]}")
+    check("Order has tracking number", data and data.get('tracking_number'),
+          f"missing tracking_number: {data}")
+
+    # Submit with snake_case keys (matching the OLD broken dashboard form)
+    resp2 = client.post('/api/orders', json={
+        'full_name': 'Test Customer',
+        'company_name': 'Test Co',
+        'email': email,
+        'phone': '+639171234567',
+        'service_required': 'Air Freight',
+        'shippingMethod': 'Air',
+        'origin': 'Davao City',
+        'destination': 'Japan',
+        'cargo_type': 'Can Goods',
+        'weight': '500',
+        'message': 'Be careful of this',
+    }, headers={'X-CSRFToken': csrf_token}, follow_redirects=False)
+    check("Snake_case keys rejected with 400", resp2.status_code == 400,
+          f"status={resp2.status_code}")
+    data2 = resp2.get_json()
+    check("400 response indicates validation failed",
+          data2 and data2.get('error') and 'validation' in data2.get('error', '').lower(),
+          f"body={resp2.get_data(as_text=True)[:200]}")
+
+
 def test_bg_customer_cannot_assign_order_to_another_customer():
     print("\n=== Scenario BG: Customer cannot assign order to another customer ===")
     client_a = te.setup_test_client()

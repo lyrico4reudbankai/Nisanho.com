@@ -154,11 +154,11 @@
                   <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                   <div class="sm:col-span-2">
                     <label class="block text-xs font-medium text-slate-400 mb-1">Full Name</label>
-                    <input type="text" name="full_name" value="{{ customer.full_name }}" required class="input-field w-full" placeholder="John Doe">
+                    <input type="text" name="fullName" value="{{ customer.full_name }}" required class="input-field w-full" placeholder="John Doe">
                   </div>
                   <div>
                     <label class="block text-xs font-medium text-slate-400 mb-1">Company Name</label>
-                    <input type="text" name="company_name" value="{{ customer.company_name or '' }}" class="input-field w-full" placeholder="Company (optional)">
+                    <input type="text" name="companyName" value="{{ customer.company_name or '' }}" class="input-field w-full" placeholder="Company (optional)">
                   </div>
                   <div class="sm:col-span-2">
                     <label class="block text-xs font-medium text-slate-400 mb-1">Email</label>
@@ -170,7 +170,7 @@
                   </div>
                   <div class="sm:col-span-2">
                     <label class="block text-xs font-medium text-slate-400 mb-1">Service Required</label>
-                    <select name="service_required" required class="input-field w-full">
+                    <select name="service" required class="input-field w-full">
                       <option value="">Select a service</option>
                       <option value="Domestic Shipping">Domestic Shipping</option>
                       <option value="International Shipping">International Shipping</option>
@@ -189,7 +189,7 @@
                   </div>
                   <div>
                     <label class="block text-xs font-medium text-slate-400 mb-1">Cargo Type</label>
-                    <input type="text" name="cargo_type" class="input-field w-full" placeholder="General merchandise">
+                    <input type="text" name="cargoType" class="input-field w-full" placeholder="General merchandise">
                   </div>
                   <div class="sm:col-span-2">
                     <label class="block text-xs font-medium text-slate-400 mb-1">Weight / Volume</label>
@@ -537,7 +537,12 @@
           form.reset();
           setTimeout(() => switchSection('my-orders'), 1500);
         } else {
-          statusEl.textContent = (d && d.error) || 'Failed to submit order.';
+          let msg = (d && d.error) || 'Failed to submit order.';
+          if (d && d.errors) {
+            const firstKey = Object.keys(d.errors)[0];
+            msg = d.errors[firstKey] || msg;
+          }
+          statusEl.textContent = msg;
           statusEl.className = 'mt-2 text-xs text-rose-400';
         }
       } catch (err) {
