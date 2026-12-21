@@ -1885,8 +1885,28 @@
               .then(async (res) => {
                 const data = await res.json();
                 if (!res.ok) {
-                  const details = data.errors ? Object.values(data.errors).join(' ') : data.error;
-                  throw new Error(details || 'The order could not be saved.');
+                  // Hide all field errors first, then show backend-specific ones
+                  [nameErr, emailErr, phoneErr, serviceErr].forEach(errEl => {
+                    if (errEl) errEl.classList.add('hidden');
+                  });
+                  const fieldMap = {
+                    fullName: nameErr,
+                    email: emailErr,
+                    phone: phoneErr,
+                    service: serviceErr,
+                  };
+                  if (data.errors) {
+                    Object.entries(data.errors).forEach(([field, msg]) => {
+                      const errEl = fieldMap[field];
+                      if (errEl) {
+                        errEl.textContent = msg;
+                        errEl.classList.remove('hidden');
+                      }
+                    });
+                    const details = Object.values(data.errors).join(' ');
+                    throw new Error(details || 'The order could not be saved.');
+                  }
+                  throw new Error(data.error || 'The order could not be saved.');
                 }
                 return data;
               })

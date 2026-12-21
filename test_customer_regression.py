@@ -2731,6 +2731,87 @@ def test_bf_authenticated_customer_can_submit_order():
           f"missing order_id: {data}")
 
 
+def test_bi_authenticated_order_rejected_when_service_empty():
+    print("\n=== Scenario BI: Authenticated order rejected when service empty ===")
+    client = te.setup_test_client()
+    email = te.unique_email("custBI")
+    te.register_customer(client, email)
+    te.login_customer(client, email)
+
+    with client.session_transaction() as sess:
+        customer_id = sess.get('customer_id')
+        csrf_token = sess.get('csrf_token')
+    check("Customer logged in", customer_id is not None)
+
+    # Submit with empty service (simulating "Select a service" dropdown state)
+    resp = client.post('/api/orders', json={
+        'fullName': 'Test Customer',
+        'companyName': 'Test Co',
+        'email': email,
+        'phone': '+639171234567',
+        'service': '',
+        'shippingMethod': 'Air',
+        'origin': 'Davao City',
+        'destination': 'Japan',
+        'cargoType': 'Can Goods',
+        'weight': '500',
+        'message': 'Be careful of this',
+    }, headers={'X-CSRFToken': csrf_token}, follow_redirects=False)
+    check("Empty service rejected with 400", resp.status_code == 400,
+          f"status={resp.status_code}")
+    data = resp.get_json()
+    check("400 response indicates validation failed",
+          data and data.get('error') and 'validation' in data.get('error', '').lower(),
+          f"body={resp.get_data(as_text=True)[:200]}")
+    check("Service error present in errors", data and data.get('errors') and 'service' in data.get('errors', {}),
+          f"body={resp.get_data(as_text=True)[:200]}")
+    check("Service error message specific", data and data.get('errors') and data['errors'].get('service') == 'Service required is required.',
+          f"body={resp.get_data(as_text=True)[:200]}")
+
+    # Verify no order was created
+    resp2 = client.get('/customer', follow_redirects=False)
+    check("No order created for empty service",
+          'NIS-' not in resp2.get_data(as_text=True),
+          "order should not exist")
+
+
+def test_bj_authenticated_order_preserves_selected_service():
+    print("\n=== Scenario BJ: Selected service preserved in order payload ===")
+    client = te.setup_test_client()
+    email = te.unique_email("custBJ")
+    te.register_customer(client, email)
+    te.login_customer(client, email)
+
+    with client.session_transaction() as sess:
+        customer_id = sess.get('customer_id')
+        csrf_token = sess.get('csrf_token')
+    check("Customer logged in", customer_id is not None)
+
+    # Submit with a valid service selected (as if user chose from dropdown)
+    resp = client.post('/api/orders', json={
+        'fullName': 'Test Customer',
+        'companyName': 'Test Co',
+        'email': email,
+        'phone': '+639171234567',
+        'service': 'Air Freight',
+        'shippingMethod': 'Air',
+        'origin': 'Davao City',
+        'destination': 'Japan',
+        'cargoType': 'Can Goods',
+        'weight': '500',
+        'message': 'Be careful of this',
+    }, headers={'X-CSRFToken': csrf_token}, follow_redirects=False)
+    check("Valid service accepted with 201", resp.status_code == 201,
+          f"status={resp.status_code}")
+    data = resp.get_json()
+    check("Order created successfully", data and data.get('ok') is True,
+          f"body={resp.get_data(as_text=True)[:200]}")
+    check("Order has tracking number", data and data.get('tracking_number'),
+          f"missing tracking_number: {data}")
+    check("Order has ID", data and data.get('order_id') is not None,
+          f"missing order_id: {data}")
+
+
 def test_bg_customer_cannot_assign_order_to_another_customer():
     print("\n=== Scenario BG: Customer cannot assign order to another customer ===")
     client_a = te.setup_test_client()
