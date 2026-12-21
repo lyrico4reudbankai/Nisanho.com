@@ -2157,7 +2157,7 @@ def generate_tracking_number(order_id):
 # ----------------------------------------------------------------------
 @app.route("/")
 def customer_home():
-    return render_template("customer/index.html")
+    return render_template("customer/index.html", customer_logged_in=bool(session.get("customer_id")))
 
 
 # ----------------------------------------------------------------------
@@ -2467,6 +2467,11 @@ def reset_password(token):
 
 @app.route("/api/orders", methods=["POST"])
 def api_create_order():
+    # Require a valid customer session for all order submissions.
+    # Unauthenticated requests are rejected before any validation or DB write.
+    if not session.get("customer_id"):
+        return jsonify({"ok": False, "error": "Customer login required to place an order."}), 401
+
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         data = request.form.to_dict()

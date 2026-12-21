@@ -102,7 +102,7 @@
   </style>
   <link rel="stylesheet" href="{{ url_for('static', filename='css/site.css', v='20261218c') }}" />
 </head>
-<body class="customer-site antialiased selection:bg-orange selection:text-slate-950">
+<body class="customer-site antialiased selection:bg-orange selection:text-slate-950" data-customer-logged-in="{{ customer_logged_in|lower }}">
 
   <!-- ==================== STICKY NAVIGATION ==================== -->
   <header id="main-header" class="fixed top-0 left-0 right-0 z-50 transition-all duration-300 bg-navy/95 backdrop-blur-md border-b border-white/10">
@@ -961,6 +961,7 @@
       </div>
 
       <!-- Quote Form Container -->
+      {% if customer_logged_in %}
       <div class="bg-white border border-gray-200 rounded-2xl p-6 sm:p-10 shadow-sm reveal-elem">
         
         <form id="quote-form" method="POST" action="{{ url_for('api_create_order') }}" class="space-y-6" novalidate>
@@ -1179,7 +1180,31 @@
           </button>
         </div>
 
+      {% else %}
+      <!-- Login-required instruction for logged-out visitors -->
+      <div class="bg-white border border-gray-200 rounded-2xl p-6 sm:p-10 shadow-sm reveal-elem text-center">
+        <div class="w-14 h-14 rounded-lg bg-orange-light text-orange flex items-center justify-center text-2xl mx-auto mb-4">
+          <i class="fa-solid fa-lock"></i>
+        </div>
+        <h3 class="text-xl font-heading font-extrabold text-navy mb-3">Customer Login Required</h3>
+        <p class="text-sm text-gray-600 mb-6 max-w-md mx-auto leading-relaxed">
+          To request a logistics service or submit an order, please log in to your Nisanho customer account first. If you don't have an account, create one to get started.
+        </p>
+        <div class="space-y-3 mx-auto max-w-sm">
+          <a href="{{ url_for('customer_login', next='/customer#place-order') }}" class="block w-full py-3 px-4 rounded-lg bg-orange hover:bg-orange-hover text-white text-center font-semibold shadow-md transition-all hover:-translate-y-0.5">
+            <i class="fa-solid fa-right-to-bracket mr-2"></i>Log In
+          </a>
+          <a href="{{ url_for('customer_register') }}" class="block w-full py-3 px-4 rounded-lg border border-gray-300 text-center font-semibold text-gray-700 hover:bg-gray-50 transition-colors">
+            <i class="fa-solid fa-user-plus mr-2"></i>Create Account
+          </a>
+        </div>
+        <p class="mt-4 text-xs text-gray-400">
+          Already have an account? <a href="{{ url_for('customer_login', next='/customer#place-order') }}" class="text-orange hover:text-orange-hover font-medium">Log in here</a>.
+        </p>
       </div>
+      {% endif %}
+
+    </div>
 
     </div>
   </section>
@@ -1530,6 +1555,37 @@
           Inquire About This Service
         </a>
       </div>
+    </div>
+  </div>
+
+  <!-- ==================== LOGIN REQUIRED MODAL ==================== -->
+  <div id="login-required-modal" class="fixed inset-0 z-50 hidden flex items-center justify-center p-4 bg-navy/80 backdrop-blur-sm" role="dialog" aria-modal="true" aria-labelledby="login-required-title">
+    <div class="bg-white rounded-2xl max-w-md w-full p-6 sm:p-8 shadow-2xl border border-orange-500/40 relative transform transition-all">
+      <button type="button" id="login-required-close-btn" class="absolute top-4 right-4 text-gray-400 hover:text-navy p-2 rounded-lg" aria-label="Close">
+        <i class="fa-solid fa-xmark text-lg"></i>
+      </button>
+
+      <div class="w-12 h-12 rounded-lg bg-orange-light text-orange flex items-center justify-center text-xl mb-4">
+        <i class="fa-solid fa-lock"></i>
+      </div>
+
+      <h3 id="login-required-title" class="text-xl font-heading font-extrabold text-navy mb-2">Customer Login Required</h3>
+      <p class="text-sm text-gray-600 mb-6 leading-relaxed">
+        To request a logistics service or submit an order, please log in to your Nisanho customer account first. If you don't have an account, create one to get started.
+      </p>
+
+      <div class="space-y-3">
+        <a href="{{ url_for('customer_login', next='/customer#place-order') }}" class="block w-full py-3 px-4 rounded-lg bg-orange hover:bg-orange-hover text-white text-center font-semibold shadow-md transition-all hover:-translate-y-0.5">
+          <i class="fa-solid fa-right-to-bracket mr-2"></i>Log In
+        </a>
+        <a href="{{ url_for('customer_register') }}" class="block w-full py-3 px-4 rounded-lg border border-gray-300 text-center font-semibold text-gray-700 hover:bg-gray-50 transition-colors">
+          <i class="fa-solid fa-user-plus mr-2"></i>Create Account
+        </a>
+      </div>
+
+      <p class="mt-4 text-xs text-gray-400 text-center">
+        Already have an account? <a href="{{ url_for('customer_login', next='/customer#place-order') }}" class="text-orange hover:text-orange-hover font-medium">Log in here</a>.
+      </p>
     </div>
   </div>
 
@@ -1934,6 +1990,43 @@
       if (yearEl) {
         yearEl.textContent = new Date().getFullYear();
       }
+
+      // 9. Login-required flow for order/quote actions
+      const customerLoggedIn = document.body.dataset.customerLoggedIn === 'true';
+      const loginModal = document.getElementById('login-required-modal');
+      const loginCloseBtn = document.getElementById('login-required-close-btn');
+
+      const quoteButtons = document.querySelectorAll(
+        '#desktop-quote-cta, #hero-quote-cta, #modal-quote-btn, a[href="#quote"]'
+      );
+
+      function openLoginModal() {
+        if (loginModal) loginModal.classList.remove('hidden');
+      }
+
+      function closeLoginModal() {
+        if (loginModal) loginModal.classList.add('hidden');
+      }
+
+      if (loginCloseBtn) {
+        loginCloseBtn.addEventListener('click', closeLoginModal);
+      }
+
+      if (loginModal) {
+        loginModal.addEventListener('click', (e) => {
+          if (e.target === loginModal) closeLoginModal();
+        });
+      }
+
+      quoteButtons.forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          if (!customerLoggedIn) {
+            e.preventDefault();
+            openLoginModal();
+          }
+          // If logged in, allow default navigation to #quote section
+        });
+      });
     });
   </script>
 </body>

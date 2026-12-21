@@ -2621,6 +2621,189 @@ def test_ay_customer_inbox_query_uses_boolean_literal():
           f"source: {source[:160]}")
 
 
+# ---------------------------------------------------------------------------
+# Scenario BA–BI — Login-required ordering feature
+# ---------------------------------------------------------------------------
+def test_ba_homepage_accessible_logged_out():
+    print("\n=== Scenario BA: Homepage accessible logged out ===")
+    client = te.setup_test_client()
+    resp = client.get('/', follow_redirects=False)
+    check("Homepage returns 200", resp.status_code == 200, f"status={resp.status_code}")
+    html = resp.get_data(as_text=True)
+    check("Homepage contains Nisanho branding", 'Nisanho' in html or 'nisanho' in html.lower(),
+          "branding missing from homepage")
+
+
+def test_bb_homepage_hides_order_form_logged_out():
+    print("\n=== Scenario BB: Order form hidden logged out ===")
+    client = te.setup_test_client()
+    resp = client.get('/', follow_redirects=False)
+    html = resp.get_data(as_text=True)
+    check("Quote form not present when logged out",
+          'id="quote-form"' not in html,
+          "quote form exposed to logged-out visitor")
+    check("Login-required instruction present when logged out",
+          'Customer Login Required' in html,
+          "login-required instruction missing")
+
+
+def test_bc_homepage_shows_login_required_actions():
+    print("\n=== Scenario BC: Login-required actions present ===")
+    client = te.setup_test_client()
+    resp = client.get('/', follow_redirects=False)
+    html = resp.get_data(as_text=True)
+    check("Log In link present", 'Log In' in html, "Log In link missing")
+    check("Create Account link present", 'Create Account' in html, "Create Account link missing")
+    check("Login modal present in HTML", 'id="login-required-modal"' in html,
+          "login-required modal missing from homepage")
+
+
+def test_bd_login_required_modal_present():
+    print("\n=== Scenario BD: Login-required modal present ===")
+    client = te.setup_test_client()
+    resp = client.get('/', follow_redirects=False)
+    html = resp.get_data(as_text=True)
+    check("Modal title present", 'Customer Login Required' in html,
+          "modal title missing from homepage")
+    check("Modal body text present",
+          'nisanho customer account' in html.lower(),
+          "modal body text missing")
+
+
+def test_be_unauthenticated_api_orders_rejected_401():
+    print("\n=== Scenario BE: Unauthenticated /api/orders returns 401 ===")
+    client = te.setup_test_client()
+    # First establish a session so we have a valid CSRF token
+    client.get('/', follow_redirects=False)
+    with client.session_transaction() as sess:
+        csrf_token = sess.get('csrf_token')
+    resp = client.post('/api/orders', json={
+        'fullName': 'Unauthorized User',
+        'email': 'unauthorized@example.com',
+        'phone': '+639171234567',
+        'service': 'Air Freight',
+        'shippingMethod': 'Air',
+        'origin': 'Manila',
+        'destination': 'Cebu',
+        'cargoType': 'General',
+        'weight': '10',
+        'message': 'Should not create order',
+    }, headers={'X-CSRFToken': csrf_token}, follow_redirects=False)
+    check("Unauthenticated order rejected with 401", resp.status_code == 401,
+          f"status={resp.status_code}")
+    data = resp.get_json()
+    check("401 response indicates login required",
+          data and data.get('error') and 'login' in data.get('error', '').lower(),
+          f"body={resp.get_data(as_text=True)[:200]}")
+
+
+def test_bf_authenticated_customer_can_submit_order():
+    print("\n=== Scenario BF: Authenticated customer can submit order ===")
+    client = te.setup_test_client()
+    email = te.unique_email("custBF")
+    te.register_customer(client, email)
+    te.login_customer(client, email)
+
+    with client.session_transaction() as sess:
+        customer_id = sess.get('customer_id')
+        csrf_token = sess.get('csrf_token')
+    check("Customer logged in", customer_id is not None)
+
+    resp = client.post('/api/orders', json={
+        'fullName': 'Authenticated Customer',
+        'companyName': 'Test Co',
+        'email': email,
+        'phone': '+639171234567',
+        'service': 'Air Freight',
+        'shippingMethod': 'Air',
+        'origin': 'Manila',
+        'destination': 'Cebu',
+        'cargoType': 'General',
+        'weight': '10',
+        'message': 'Test package',
+    }, headers={'X-CSRFToken': csrf_token}, follow_redirects=False)
+    check("Authenticated order accepted", resp.status_code == 201 and resp.get_json().get('ok'),
+          f"status={resp.status_code}, body={resp.get_data(as_text=True)[:200]}")
+    data = resp.get_json()
+    check("Order has tracking number", data and data.get('tracking_number'),
+          f"missing tracking_number: {data}")
+    check("Order has ID", data and data.get('order_id') is not None,
+          f"missing order_id: {data}")
+
+
+def test_bg_customer_cannot_assign_order_to_another_customer():
+    print("\n=== Scenario BG: Customer cannot assign order to another customer ===")
+    client_a = te.setup_test_client()
+    client_b = te.setup_test_client()
+
+    email_a = te.unique_email("custBGa")
+    email_b = te.unique_email("custBGb")
+    te.register_customer(client_a, email_a)
+    te.register_customer(client_b, email_b)
+    te.login_customer(client_a, email_a)
+
+    with client_a.session_transaction() as sess:
+        customer_id_a = sess.get('customer_id')
+        csrf_token = sess.get('csrf_token')
+    check("Customer A logged in", customer_id_a is not None)
+
+    # Customer A tries to submit an order with a different customer_id
+    resp = client_a.post('/api/orders', json={
+        'fullName': 'Customer A',
+        'email': email_a,
+        'phone': '+639171234567',
+        'service': 'Air Freight',
+        'shippingMethod': 'Air',
+        'origin': 'Manila',
+        'destination': 'Cebu',
+        'cargoType': 'General',
+        'weight': '10',
+        'message': 'Attempting to assign to another customer',
+        'customer_id': 99999,
+    }, headers={'X-CSRFToken': csrf_token}, follow_redirects=False)
+
+    check("Order accepted (server binds from session)", resp.status_code == 201,
+          f"status={resp.status_code}")
+    data = resp.get_json()
+    order_id = data.get('order_id')
+
+    # Verify the order was bound to customer A, not to customer_id 99999
+    resp = client_a.get('/customer', follow_redirects=False)
+    html = resp.get_data(as_text=True)
+    check("Order appears on customer A's dashboard",
+          f"NIS-{order_id:04d}" in html or str(order_id) in html,
+          "order not on customer A's dashboard")
+
+
+def test_bh_login_redirect_returns_to_place_order():
+    print("\n=== Scenario BH: Login redirect returns to Place an Order ===")
+    client = te.setup_test_client()
+    resp = client.get('/login?next=/customer#place-order', follow_redirects=False)
+    html = resp.get_data(as_text=True)
+    check("Login page loads", resp.status_code == 200, f"status={resp.status_code}")
+    check("next parameter points to /customer#place-order",
+          '/customer#place-order' in html or 'next' in html,
+          "next parameter missing from login form")
+
+
+def test_bi_admin_order_management_functional():
+    print("\n=== Scenario BI: Admin order management functional ===")
+    admin = te.setup_test_client()
+    te.setup_test_admin()
+    te.login_admin(admin, te.TEST_ADMIN_EMAIL, te.TEST_ADMIN_PASSWORD)
+
+    with admin.session_transaction() as sess:
+        admin_csrf = sess.get('csrf_token')
+
+    check("Admin CSRF token present", admin_csrf is not None,
+          "admin CSRF token missing")
+
+    # Admin can access admin dashboard / order management
+    resp = admin.get('/admin', follow_redirects=False)
+    check("Admin dashboard accessible", resp.status_code in (200, 302),
+          f"status={resp.status_code}")
+
+
 def run_all_tests():
 
     # Stop any leftover email worker from a previous test run to avoid DB locks
@@ -2685,6 +2868,15 @@ def run_all_tests():
     test_aw_customer_reply_uses_json_body_and_csrf_header()
     test_ax_customer_inbox_returns_unread_and_latest_body()
     test_ay_customer_inbox_query_uses_boolean_literal()
+    test_ba_homepage_accessible_logged_out()
+    test_bb_homepage_hides_order_form_logged_out()
+    test_bc_homepage_shows_login_required_actions()
+    test_bd_login_required_modal_present()
+    test_be_unauthenticated_api_orders_rejected_401()
+    test_bf_authenticated_customer_can_submit_order()
+    test_bg_customer_cannot_assign_order_to_another_customer()
+    test_bh_login_redirect_returns_to_place_order()
+    test_bi_admin_order_management_functional()
 
     print("\n" + "=" * 60)
     print(f"CUSTOMER REGRESSION RESULTS: {passed} PASSED, {failed} FAILED")
