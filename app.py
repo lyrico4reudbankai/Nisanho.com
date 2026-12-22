@@ -72,47 +72,65 @@ _RESPONSE_HEADER = "X-Correlation-ID"
 
 # Email system initialization: thread-safe, lazy, works under Gunicorn
 # (app:app entry point never calls main()). Ensures the email_notifications
-# table exists and the background worker thread is started exactly once.
+# table exists and the background worker thread is running exactly once per
+# process. The worker is started lazily on first use and restarted if it dies.
 _email_system_initialized = False
 _email_system_lock = threading.Lock()
+_email_worker_started = False
 
 
 def ensure_email_system() -> None:
-    """Create email_notifications table and start the background worker (lazy, thread-safe).
+    """Create email_notifications table and ensure the background worker is running.
 
     Safe to call from any thread; initialization happens at most once.
-    Works under Gunicorn (app:app) where main() is never executed.
+    Works under Gunicorn (app:app entry point) where main() is never executed.
 
-    The initialized flag is set only after successful database initialization.
-    If initialization fails, the flag remains False so a later call retries.
-    The worker is not started unless table initialization succeeded.
+    If database initialization fails, the flag remains False so a later call
+    retries. The worker thread is started only after table initialization
+    succeeds, and is restarted if it has died.
+
+    This function is called from send_email() on every enqueue, so the worker
+    is guaranteed to be running whenever there is mail to send.
     """
-    global _email_system_initialized, _email_worker_thread
-    if _email_system_initialized:
-        return
+    global _email_system_initialized, _email_worker_started, _email_worker_thread
     with _email_system_lock:
-        if _email_system_initialized:
-            return
-        init_ok = False
-        try:
-            # Create the email_notifications table for the configured DB type.
-            if is_using_postgresql():
-                _init_email_table_postgresql()
-            elif is_using_mariadb() or is_using_mariadb_pymysql():
-                _init_email_table_mariadb()
-            elif is_using_sqlite():
-                _init_email_table_sqlite()
-            init_ok = True
-        except Exception:
-            app.logger.exception("Failed to initialize email_notifications table")
-        if init_ok:
-            # Start the background worker thread directly (avoid reentrant lock via
-            # start_email_worker() -> ensure_email_system()).
-            if _email_worker_thread is None or not _email_worker_thread.is_alive():
-                _email_worker_stop.clear()
-                _email_worker_thread = threading.Thread(target=_email_worker_loop, daemon=True, name="nisanho-email-worker")
-                _email_worker_thread.start()
-            _email_system_initialized = True
+        # --- Database initialization (retried until it succeeds) ---
+        if not _email_system_initialized:
+            try:
+                if is_using_postgresql():
+                    _init_email_table_postgresql()
+                elif is_using_mariadb() or is_using_mariadb_pymysql():
+                    _init_email_table_mariadb()
+                elif is_using_sqlite():
+                    _init_email_table_sqlite()
+                _email_system_initialized = True
+                app.logger.info(
+                    "Email system initialized (%s backend)",
+                    "postgresql" if is_using_postgresql() else
+                    "mariadb" if is_using_mariadb() or is_using_mariadb_pymysql() else
+                    "sqlite",
+                )
+            except Exception:
+                app.logger.exception("Failed to initialize email_notifications table")
+                _email_system_initialized = False
+                # Do not start the worker if the table is not ready.
+                return
+
+        # --- Worker thread: ensure it is running ---
+        if _email_worker_thread is None or not _email_worker_thread.is_alive():
+            if _email_worker_started:
+                app.logger.warning("Email worker thread died; restarting")
+            _email_worker_stop.clear()
+            _email_worker_thread = threading.Thread(
+                target=_email_worker_loop,
+                daemon=True,
+                name="nisanho-email-worker",
+            )
+            _email_worker_thread.start()
+            _email_worker_started = True
+            app.logger.info("Email worker thread started")
+        else:
+            app.logger.debug("Email worker thread already running")
 
 
 def _init_email_table_postgresql() -> None:
@@ -1851,14 +1869,25 @@ def _process_email_queue() -> None:
 def _email_worker_loop() -> None:
     """Background worker loop: process pending emails every 10 seconds,
     or immediately when woken by send_email(). Sends happen in this
-    background thread, never in the HTTP request thread."""
+    background thread, never in the HTTP request thread.
+
+    The loop is resilient to per-batch failures: if _process_email_queue()
+    raises, the worker logs the error and continues, so a single bad email
+    cannot kill the worker.
+    """
+    app.logger.info("Email worker loop entering main cycle")
     while not _email_worker_stop.is_set():
         # Wait up to 10s, or return immediately when send_email() sets the wake flag.
         _email_worker_wake.wait(10.0)
         _email_worker_wake.clear()
         if _email_worker_stop.is_set():
             break
-        _process_email_queue()
+        try:
+            _process_email_queue()
+        except Exception:
+            # Never let an unhandled exception kill the worker thread.
+            app.logger.exception("Email worker queue processing failed; continuing")
+    app.logger.info("Email worker loop exiting")
 
 
 def start_email_worker() -> None:
@@ -1872,10 +1901,13 @@ def start_email_worker() -> None:
 
 
 def stop_email_worker() -> None:
-    """Stop the background email worker thread."""
+    """Stop the background email worker thread and wait for full termination."""
     _email_worker_stop.set()
+    _email_worker_wake.set()
     if _email_worker_thread is not None:
-        _email_worker_thread.join(timeout=5.0)
+        _email_worker_thread.join(timeout=10.0)
+        if _email_worker_thread.is_alive():
+            app.logger.warning("Email worker thread did not terminate within 10s")
 
 
 def _update_contact_reply_email_status(reply_id, sent, error):
@@ -4747,6 +4779,49 @@ def api_customer_notifications():
     except Exception:
         notifications = []
     return jsonify({'ok': True, 'notifications': notifications})
+
+
+# ----------------------------------------------------------------------
+# Email worker health diagnostic API
+# ----------------------------------------------------------------------
+@app.route('/api/admin/email/worker-health', methods=['GET'])
+@login_required
+def api_admin_email_worker_health():
+    """Return the health of the background email worker and queue.
+
+    Never exposes API keys, credentials, or other secrets.
+    """
+    worker_alive = _email_worker_thread is not None and _email_worker_thread.is_alive()
+    try:
+        conn = get_db_connection()
+        try:
+            cur = conn.cursor()
+            if is_using_postgresql():
+                cur.execute(
+                    "SELECT status, count(*) FROM email_notifications GROUP BY status"
+                )
+            else:
+                cur.execute(_translate_query(
+                    "SELECT status, count(*) FROM email_notifications GROUP BY status"
+                ))
+            status_counts = {}
+            for row in cur.fetchall():
+                status_counts[row[0]] = row[1]
+        finally:
+            _release_db_connection(conn)
+    except Exception:
+        status_counts = {}
+        app.logger.exception("Failed to read email queue counts for health check")
+
+    return jsonify({
+        'ok': True,
+        'email_system_initialized': _email_system_initialized,
+        'worker_running': worker_alive,
+        'worker_started': _email_worker_started,
+        'queue_counts': status_counts,
+        'pending_count': status_counts.get('pending', 0),
+        'failed_count': status_counts.get('failed', 0),
+    })
 
 
 @app.route('/api/customer/notifications/unread-count', methods=['GET'])

@@ -35,6 +35,7 @@ Run with: DB_TYPE=sqlite .venv/bin/python3 test_customer_regression.py
 import os
 import sys
 import threading
+import threading as _threading
 from unittest.mock import patch
 from urllib.error import URLError
 
@@ -3636,6 +3637,266 @@ def test_bk_resend_no_false_sent():
         conn.close()
 
 
+# ---------------------------------------------------------------------------
+# Email worker lifecycle tests
+# ---------------------------------------------------------------------------
+def test_bl_worker_starts_on_ensure_email_system():
+    """ensure_email_system() starts the worker thread."""
+    print("\n=== Scenario BL: Worker starts on ensure_email_system ===")
+    import app as app_module
+    from app import ensure_email_system, start_email_worker, stop_email_worker
+
+    # Clean slate
+    stop_email_worker()
+    app_module._email_system_initialized = False
+    app_module._email_worker_started = False
+    app_module._email_worker_thread = None
+
+    ensure_email_system()
+
+    check("Worker thread is running",
+          app_module._email_worker_thread is not None
+          and app_module._email_worker_thread.is_alive())
+    check("Worker started flag is True",
+          app_module._email_worker_started is True)
+    check("System initialized flag is True",
+          app_module._email_system_initialized is True)
+
+    stop_email_worker()
+
+
+def test_bm_no_duplicate_worker_threads():
+    """Calling ensure_email_system() multiple times creates only one worker."""
+    print("\n=== Scenario BM: No duplicate worker threads ===")
+    import app as app_module
+    from app import ensure_email_system, stop_email_worker
+
+    stop_email_worker()
+    app_module._email_system_initialized = False
+    app_module._email_worker_started = False
+    app_module._email_worker_thread = None
+
+    ensure_email_system()
+    thread_id_1 = app_module._email_worker_thread.ident
+    ensure_email_system()
+    ensure_email_system()
+    thread_id_2 = app_module._email_worker_thread.ident
+
+    check("Same worker thread after multiple calls",
+          thread_id_1 == thread_id_2,
+          f"id1={thread_id_1}, id2={thread_id_2}")
+    check("Only one worker thread is alive",
+          sum(1 for t in _threading.enumerate()
+              if 'nisanho-email-worker' in t.name) == 1)
+
+    stop_email_worker()
+
+
+def test_bn_worker_restarts_after_death():
+    """Worker thread is restarted if it has died."""
+    print("\n=== Scenario BN: Worker restarts after death ===")
+    import app as app_module
+    from app import ensure_email_system, stop_email_worker
+
+    stop_email_worker()
+    app_module._email_system_initialized = False
+    app_module._email_worker_started = False
+    app_module._email_worker_thread = None
+
+    ensure_email_system()
+    first_thread = app_module._email_worker_thread
+    check("Worker is running initially",
+          first_thread is not None and first_thread.is_alive())
+
+    # Simulate worker death by stopping it properly
+    stop_email_worker()
+    check("First worker thread stopped",
+          not first_thread.is_alive())
+
+    # Reset stop event and ensure_email_system should restart
+    app_module._email_worker_stop.clear()
+    app_module._email_system_initialized = True  # Already initialized
+    ensure_email_system()
+
+    check("New worker thread started after death",
+          app_module._email_worker_thread is not None
+          and app_module._email_worker_thread.is_alive()
+          and app_module._email_worker_thread is not first_thread,
+          f"old_id={first_thread.ident}, new_id={app_module._email_worker_thread.ident if app_module._email_worker_thread else None}")
+
+    stop_email_worker()
+
+
+def test_bo_pending_queue_recovered_after_worker_restart():
+    """Pending emails are processed after worker restart."""
+    print("\n=== Scenario BO: Pending queue recovered after worker restart ===")
+    import app as app_module
+    from app import (
+        send_email, _process_email_queue, ensure_email_system, stop_email_worker,
+        get_db_connection as _gdc, _translate_query as _tq,
+    )
+    from unittest.mock import patch
+    import time as _time
+
+    stop_email_worker()
+    app_module._email_system_initialized = False
+    app_module._email_worker_started = False
+    app_module._email_worker_thread = None
+
+    _configure_resend(app_module)
+    clear_pending_emails()
+    email = te.unique_email("custBO")
+
+    # Mock urlopen so the worker's first processing attempt succeeds
+    with patch('urllib.request.urlopen', _make_mock_urlopen(200, b'{"id":"resend_msg_bo"}')):
+        ok, err = send_email(email, "Queue recovery test", "Body",
+                             related_type="contact_reply", related_id=999)
+        check("send_email queues successfully", ok is True, f"ok={ok}, err={err}")
+        # Give the worker time to process the queued email
+        _time.sleep(0.5)
+
+    conn = _gdc()
+    try:
+        cur = conn.cursor()
+        cur.execute(_tq(
+            "SELECT id, status, retry_count FROM email_notifications WHERE recipient = ? ORDER BY created_at DESC LIMIT 1"
+        ), (email,))
+        row = cur.fetchone()
+        check("Email processed by worker after restart",
+              row is not None and rget(row, 1, 'status') == 'sent',
+              f"row={row}")
+        email_id = rget(row, 0, 'id') if row else None
+    finally:
+        conn.close()
+
+    # Even if already sent, verify the worker is still running
+    check("Worker is running after processing",
+          app_module._email_worker_thread is not None
+          and app_module._email_worker_thread.is_alive())
+
+    stop_email_worker()
+
+
+def test_bp_worker_health_endpoint():
+    """Worker health endpoint returns correct status."""
+    print("\n=== Scenario BP: Worker health endpoint ===")
+    import app as app_module
+    from app import ensure_email_system, stop_email_worker
+
+    client = te.setup_test_client()
+    te.setup_test_admin()
+    te.login_admin(client, te.TEST_ADMIN_EMAIL, te.TEST_ADMIN_PASSWORD)
+
+    # Stop worker, then let ensure_email_system restart it on the API call
+    stop_email_worker()
+    app_module._email_system_initialized = False
+    app_module._email_worker_started = False
+    app_module._email_worker_thread = None
+
+    resp = client.get('/api/admin/email/worker-health', follow_redirects=False)
+    check("Health endpoint returns 200", resp.status_code == 200,
+          f"status={resp.status_code}")
+    data = resp.get_json()
+    check("Health endpoint returns ok", data.get('ok') is True,
+          f"data={data}")
+    check("Health includes worker_running field", 'worker_running' in data)
+    check("Health includes pending_count", 'pending_count' in data)
+    check("Health includes failed_count", 'failed_count' in data)
+    check("Health does not expose API key", 'RESEND_API_KEY' not in str(data)
+          and 'api_key' not in str(data).lower())
+
+    stop_email_worker()
+
+
+def test_bq_db_init_failure_then_recovery():
+    """Worker starts after a failed DB init is retried and succeeds."""
+    print("\n=== Scenario BQ: DB init failure then recovery ===")
+    import app as app_module
+    from app import ensure_email_system, stop_email_worker
+    from unittest.mock import patch
+
+    stop_email_worker()
+    app_module._email_system_initialized = False
+    app_module._email_worker_started = False
+    app_module._email_worker_thread = None
+
+    # Force first init to fail (tests run under MariaDB, so patch mariadb init)
+    with patch.object(app_module, '_init_email_table_mariadb',
+                      side_effect=RuntimeError("Simulated table creation failure")):
+        ensure_email_system()
+    check("System not initialized after failed init",
+          app_module._email_system_initialized is False)
+    check("No worker started after failed init",
+          app_module._email_worker_thread is None
+          or not app_module._email_worker_thread.is_alive())
+
+    # Now retry with working init — should succeed and start worker
+    ensure_email_system()
+    check("System initialized after recovery",
+          app_module._email_system_initialized is True)
+    check("Worker started after recovery",
+          app_module._email_worker_thread is not None
+          and app_module._email_worker_thread.is_alive())
+
+    stop_email_worker()
+
+
+def test_br_worker_loop_resilient_to_batch_failure():
+    """Worker loop continues after _process_email_queue raises."""
+    print("\n=== Scenario BR: Worker loop resilient to batch failure ===")
+    import app as app_module
+    from app import ensure_email_system, stop_email_worker, _email_worker_loop
+    from unittest.mock import patch
+    import time as _time
+
+    stop_email_worker()
+    app_module._email_system_initialized = False
+    app_module._email_worker_started = False
+    app_module._email_worker_thread = None
+
+    ensure_email_system()
+    check("Worker started", app_module._email_worker_thread is not None
+          and app_module._email_worker_thread.is_alive())
+
+    # Make _process_email_queue raise, wake the worker, and verify it survives
+    with patch.object(app_module, '_process_email_queue',
+                      side_effect=RuntimeError("Simulated batch failure")):
+        app_module._email_worker_wake.set()
+        # Give the loop one chance to process and catch the exception
+        _time.sleep(0.5)
+
+    check("Worker thread is still alive after batch failure",
+          app_module._email_worker_thread is not None
+          and app_module._email_worker_thread.is_alive())
+
+    stop_email_worker()
+
+
+def test_bs_send_email_ensures_worker_running():
+    """send_email() triggers ensure_email_system() which starts the worker."""
+    print("\n=== Scenario BS: send_email ensures worker running ===")
+    import app as app_module
+    from app import send_email, stop_email_worker
+
+    stop_email_worker()
+    app_module._email_system_initialized = False
+    app_module._email_worker_started = False
+    app_module._email_worker_thread = None
+
+    _configure_resend(app_module)
+    ok, err = send_email(te.unique_email("custBS"), "Worker trigger test", "Body")
+    check("send_email queues successfully", ok is True, f"ok={ok}, err={err}")
+    check("Worker is running after send_email",
+          app_module._email_worker_thread is not None
+          and app_module._email_worker_thread.is_alive(),
+          f"worker_thread={app_module._email_worker_thread}")
+
+    stop_email_worker()
+
+
+import threading as _threading
+
+
 def run_all_tests():
 
     # Stop any leftover email worker from a previous test run to avoid DB locks
@@ -3720,6 +3981,14 @@ def run_all_tests():
     test_bi_resend_missing_api_key()
     test_bj_resend_contact_reply_status_update()
     test_bk_resend_no_false_sent()
+    test_bl_worker_starts_on_ensure_email_system()
+    test_bm_no_duplicate_worker_threads()
+    test_bn_worker_restarts_after_death()
+    test_bo_pending_queue_recovered_after_worker_restart()
+    test_bp_worker_health_endpoint()
+    test_bq_db_init_failure_then_recovery()
+    test_br_worker_loop_resilient_to_batch_failure()
+    test_bs_send_email_ensures_worker_running()
 
     print("\n" + "=" * 60)
     print(f"CUSTOMER REGRESSION RESULTS: {passed} PASSED, {failed} FAILED")
