@@ -64,6 +64,35 @@ def check(name, condition, detail=""):
         print(f"  FAIL: {name} — {detail}")
 
 
+def _row_val(row, idx):
+    """Safely extract a value from a DB row that may be a tuple (SQLite)
+    or dict (MariaDB DictCursor / PostgreSQL dict row)."""
+    if row is None:
+        return None
+    if isinstance(row, dict):
+        return row
+    try:
+        return row[idx]
+    except (IndexError, TypeError, KeyError):
+        return None
+
+
+def rget(row, idx, name=None, default=None):
+    """Read a column from a row that may be tuple (SQLite) or dict
+    (MariaDB DictCursor / PostgreSQL). Pass the column name when the row
+    is a dict, otherwise fall back to the positional index."""
+    if row is None:
+        return default
+    if isinstance(row, dict):
+        if name is not None and name in row:
+            return row[name]
+        return default
+    try:
+        return row[idx]
+    except (IndexError, KeyError, TypeError):
+        return default
+
+
 # Poll the database for a pending email notification for a given recipient.
 # Used because send_email runs in a background daemon thread.
 def wait_for_pending_email(recipient, timeout=5.0):
@@ -94,9 +123,30 @@ def count_pending_emails(recipient):
         cur.execute(_translate_query(
             "SELECT COUNT(*) FROM email_notifications WHERE recipient = ? AND status = 'pending'"
         ), (recipient,))
-        return cur.fetchone()[0]
+        row = cur.fetchone()
+        if row is None:
+            return 0
+        if isinstance(row, dict):
+            return int(row.get("COUNT(*)") or 0)
+        return row[0]
     finally:
         conn.close()
+
+
+def clear_pending_emails():
+    """Remove pending test emails so a scenario's _process_email_queue() batch
+    is not polluted by leftover rows from earlier scenarios (MariaDB strict
+    typing / batch errors). Test data only."""
+    from app import get_db_connection, _translate_query, _release_db_connection
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute(_translate_query(
+            "DELETE FROM email_notifications WHERE status = ?"
+        ), ('pending',))
+        conn.commit()
+    finally:
+        _release_db_connection(conn)
 
 
 def customer_dashboard_orders(client):
@@ -1354,14 +1404,28 @@ def test_x_email_queue_retries_without_duplicates():
     from app import send_email as _send_email, _process_email_queue, \
         get_db_connection as _gdc, _translate_query as _tq
     import time as _time
+    # The 2 admin replies above already queued one email each to the customer.
+    # Send 2 more directly and verify each call adds exactly one entry (no
+    # duplicates) by measuring the delta, not the absolute total. Pause the
+    # background worker for this window so it cannot auto-send reply/stale
+    # emails and skew the delta.
+    import app as _app_module
+    _app_module._email_worker_stop.set()
+    if _app_module._email_worker_thread is not None:
+        _app_module._email_worker_thread.join(timeout=5.0)
+    _app_module._email_worker_stop.clear()
+    _app_module._email_worker_thread = None
+    before = count_pending_emails(email)
     for i in range(2):
         ok, err = _send_email(email, f"Queue test #{i+1}", "Body")
         check(f"send_email call #{i+1} succeeds", ok is True, f"ok={ok}, err={err}")
     _time.sleep(0.5)
-    pending_count = count_pending_emails(email)
+    after = count_pending_emails(email)
     check("Two pending emails queued (one per send_email call, no duplicates)",
-          pending_count == 2,
-          f"pending_count={pending_count}")
+          after - before == 2,
+          f"before={before}, after={after}")
+    from app import start_email_worker as _restart_worker
+    _restart_worker()
 
 
 # ---------------------------------------------------------------------------
@@ -1423,9 +1487,9 @@ def test_y_email_recovery_after_smtp_timeout():
         ), (email,))
         row = cur.fetchone()
         check("Email found in queue after send_email",
-              row is not None and row[1] == 'pending',
+              row is not None and rget(row, 1, 'status') == 'pending',
               f"row={row}")
-        email_id = row[0] if row else None
+        email_id = rget(row, 0, 'id') if row else None
     finally:
         conn.close()
 
@@ -1442,7 +1506,7 @@ def test_y_email_recovery_after_smtp_timeout():
             ), (email_id,))
             row = cur.fetchone()
             check("Email still in queue after processing (sent or pending for retry)",
-                  row is not None and row[0] in ('sent', 'pending', 'failed'),
+                  row is not None and rget(row, 0, 'status') in ('sent', 'pending', 'failed'),
                   f"row={row}")
         finally:
             conn.close()
@@ -1593,8 +1657,13 @@ def test_ac_smtp_failure_and_retry():
 
     # Reset worker state
     app_module._email_system_initialized = False
+    app_module._email_worker_stop.set()
+    if app_module._email_worker_thread is not None:
+        app_module._email_worker_thread.join(timeout=5.0)
+    app_module._email_worker_stop.clear()
     app_module._email_worker_thread = None
 
+    clear_pending_emails()
     email = te.unique_email("custAC")
     ok, err = send_email(email, "SMTP failure test", "Body")
     check("send_email queues successfully", ok is True, f"ok={ok}, err={err}")
@@ -1608,9 +1677,9 @@ def test_ac_smtp_failure_and_retry():
         ), (email,))
         row = cur.fetchone()
         check("Email queued as pending",
-              row is not None and row[1] == 'pending',
+              row is not None and rget(row, 1, 'status') == 'pending',
               f"row={row}")
-        email_id = row[0] if row else None
+        email_id = rget(row, 0, 'id') if row else None
     finally:
         conn.close()
 
@@ -1626,13 +1695,13 @@ def test_ac_smtp_failure_and_retry():
         ), (email_id,))
         row = cur.fetchone()
         check("Status remains pending after first SMTP failure",
-              row is not None and row[0] == 'pending',
+              row is not None and rget(row, 0, 'status') == 'pending',
               f"row={row}")
         check("retry_count incremented to 1",
-              row is not None and row[1] == 1,
+              row is not None and rget(row, 1, 'retry_count') == 1,
               f"row={row}")
         check("next_retry_at is set (future retry scheduled)",
-              row is not None and row[2] is not None,
+              row is not None and rget(row, 2, 'next_retry_at') is not None,
               f"row={row}")
     finally:
         conn.close()
@@ -1650,6 +1719,14 @@ def test_ad_smtp_timeout_uncertain_delivery():
     import app as app_module
     import time
 
+    # Stop any lingering worker so a direct _process_email_queue() is not racing it
+    app_module._email_worker_stop.set()
+    if app_module._email_worker_thread is not None:
+        app_module._email_worker_thread.join(timeout=5.0)
+    app_module._email_worker_stop.clear()
+    app_module._email_worker_thread = None
+
+    clear_pending_emails()
     email = te.unique_email("custAD")
 
     # Mock mail.send to raise a timeout (SMTP timeout scenario)
@@ -1676,10 +1753,10 @@ def test_ad_smtp_timeout_uncertain_delivery():
             ), (email,))
             row = cur.fetchone()
             check("Status remains pending after timeout (uncertain delivery, retry scheduled)",
-                  row is not None and row[0] == 'pending',
+                  row is not None and rget(row, 0, 'status') == 'pending',
                   f"row={row}")
             check("retry_count = 1 after timeout",
-                  row is not None and row[1] == 1,
+                  row is not None and rget(row, 1, 'retry_count') == 1,
                   f"row={row}")
         finally:
             conn.close()
@@ -1761,8 +1838,8 @@ def test_af_pending_emails_survive_worker_restart():
             "SELECT id, status FROM email_notifications WHERE recipient = ? ORDER BY created_at DESC LIMIT 1"
         ), (email,))
         row = cur.fetchone()
-        email_id = row[0] if row else None
-        check("Email found in queue", row is not None and row[1] == 'pending', f"row={row}")
+        email_id = rget(row, 0, 'id') if row else None
+        check("Email found in queue", row is not None and rget(row, 1, 'status') == 'pending', f"row={row}")
     finally:
         conn.close()
 
@@ -1790,7 +1867,7 @@ def test_af_pending_emails_survive_worker_restart():
         ), (email_id,))
         row = cur.fetchone()
         check("Email survives worker restart",
-              row is not None and row[1] in ('pending', 'sent', 'failed'),
+              row is not None and rget(row, 1, 'status') in ('pending', 'sent', 'failed'),
               f"row={row}")
     finally:
         conn.close()
@@ -2828,6 +2905,21 @@ def test_bj_authenticated_order_preserves_selected_service():
           f"missing tracking_number: {data}")
     check("Order has ID", data and data.get('order_id') is not None,
           f"missing order_id: {data}")
+
+    # Verify the selected service was persisted on the order (not dropped/reset)
+    from app import get_db_connection as _gdc_bj, _translate_query as _tq_bj, \
+        _release_db_connection as _rel_bj
+    _conn = _gdc_bj()
+    try:
+        _cur = _conn.cursor()
+        _cur.execute(_tq_bj("SELECT service_required FROM orders WHERE id = ?"),
+                     (data.get('order_id'),))
+        _row = _cur.fetchone()
+    finally:
+        _rel_bj(_conn)
+    check("Selected service persisted on order",
+          _row is not None and rget(_row, 0, 'service_required') == 'Air Freight',
+          f"row={_row}")
 
 
 def test_bk_dashboard_form_field_names_match_backend():

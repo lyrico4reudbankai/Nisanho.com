@@ -1206,15 +1206,6 @@ def init_admin_notifications_table():
                 _release_db_connection(conn)
 
 
-# Initialize admin notifications schema under Gunicorn (app:app) where main()
-# is never executed. Safe to call multiple times; uses IF NOT EXISTS / IF NOT
-# EXISTS guards so it is repeatable and non-destructive.
-try:
-    init_admin_notifications_table()
-except Exception:
-    app.logger.exception("Admin notifications schema init skipped at import")
-
-
 def create_admin_notification(admin_id: int, customer_id: int, message_id: int, content: str, notif_type: str = "new_message"):
     """Create an admin notification record and return its id."""
     conn = None
@@ -1561,6 +1552,18 @@ def _translate_query(query: str) -> str:
     return query
 
 
+# Initialize admin notifications schema under Gunicorn (app:app) where main()
+# is never executed. Safe to call multiple times; uses IF NOT EXISTS / IF NOT
+# EXISTS guards so it is repeatable and non-destructive.
+# NOTE: must be AFTER _translate_query() definition — the MariaDB branch of
+# init_admin_notifications_table() calls _translate_query(), and NameError
+# would silently skip schema init if placed earlier in module load order.
+try:
+    init_admin_notifications_table()
+except Exception:
+    app.logger.exception("Admin notifications schema init skipped at import")
+
+
 def send_email(to: str, subject: str, body: str, html: str = None) -> tuple[bool, str | None]:
     """Queue an email for background delivery via the email_notifications table.
 
@@ -1659,7 +1662,9 @@ def _process_email_queue() -> None:
             # name extraction on subsequent iterations.
             cols = [c[0] for c in cur.description]
             for row in rows:
-                rec = dict(zip(cols, row))
+                # PyMySQL DictCursor returns dicts; zip() would iterate keys
+                # and produce {col_name: col_name} -> int('retry_count') error.
+                rec = row if isinstance(row, dict) else dict(zip(cols, row))
                 email_id = rec["id"]
                 success = _send_one_email(conn, rec)
                 now_sql2 = "NOW()" if is_using_postgresql() else "CURRENT_TIMESTAMP"
@@ -1689,22 +1694,17 @@ def _process_email_queue() -> None:
                         app.logger.warning(f"Email {email_id} failed after {max_retries} retries")
                     else:
                         backoff = min(60, 2 ** retry_count)
-                        if is_using_postgresql():
-                            retry_sql = f"{now_sql} + interval '{backoff} seconds'"
-                        elif is_using_mariadb() or is_using_mariadb_pymysql():
+                        # MariaDB / SQLite: the retry expression is SQL, not a
+                        # bound value — inline it (MariaDB is strict about
+                        # datetime params and raises 1292 otherwise).
+                        if is_using_mariadb() or is_using_mariadb_pymysql():
                             retry_sql = f"DATE_ADD({now_sql}, INTERVAL {backoff} SECOND)"
                         else:
                             # SQLite
                             retry_sql = f"datetime({now_sql}, '+{backoff} seconds')"
-                        if is_using_postgresql():
-                            cur.execute(
-                                "UPDATE email_notifications SET status = 'pending', retry_count = %s, error_message = %s, next_retry_at = {retry_sql} WHERE id = %s".format(retry_sql=retry_sql),
-                                (retry_count, "SMTP send attempt failed", email_id),
-                            )
-                        else:
-                            cur.execute(_translate_query(
-                                "UPDATE email_notifications SET status = 'pending', retry_count = ?, error_message = ?, next_retry_at = ? WHERE id = ?"
-                            ), (retry_count, "SMTP send attempt failed", retry_sql, email_id))
+                        cur.execute(_translate_query(
+                            "UPDATE email_notifications SET status = 'pending', retry_count = ?, error_message = ?, next_retry_at = " + retry_sql + " WHERE id = ?"
+                        ), (retry_count, "SMTP send attempt failed", email_id))
             conn.commit()
         except Exception:
             conn.rollback()
