@@ -9,7 +9,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache, wraps
 from getpass import getpass
 from urllib.parse import urlsplit, urlencode
@@ -1727,6 +1727,8 @@ def _send_one_email_resend_detailed(conn, row) -> tuple[bool, str]:
         headers={
             "Authorization": f"Bearer {RESEND_API_KEY}",
             "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "Nisanho-Mailer/1.0",
             "Idempotency-Key": _email_idempotency_key(row),
         },
         method="POST",
@@ -1869,17 +1871,27 @@ def _process_email_queue() -> None:
                                 ), (final_error, rec["related_id"]))
                     else:
                         backoff = min(60, 2 ** retry_count)
-                        # MariaDB / SQLite: the retry expression is SQL, not a
-                        # bound value — inline it (MariaDB is strict about
-                        # datetime params and raises 1292 otherwise).
+                        # MariaDB: inline SQL expression (bound datetime params
+                        # raise MariaDB error 1292).
                         if is_using_mariadb() or is_using_mariadb_pymysql():
                             retry_sql = f"DATE_ADD({now_sql}, INTERVAL {backoff} SECOND)"
+                            cur.execute(_translate_query(
+                                "UPDATE email_notifications SET status = 'pending', retry_count = ?, error_message = ?, next_retry_at = " + retry_sql + " WHERE id = ?"
+                            ), (retry_count, error_text[:1000], email_id))
+                        # PostgreSQL: datetime() is not a PostgreSQL function, so
+                        # use a timezone-aware Python datetime parameter instead.
+                        elif is_using_postgresql():
+                            next_retry_at = datetime.now(timezone.utc) + timedelta(seconds=backoff)
+                            cur.execute(
+                                "UPDATE email_notifications SET status = 'pending', retry_count = %s, error_message = %s, next_retry_at = %s WHERE id = %s",
+                                (retry_count, error_text[:1000], next_retry_at, email_id),
+                            )
+                        # SQLite: inline datetime() modifier.
                         else:
-                            # SQLite
                             retry_sql = f"datetime({now_sql}, '+{backoff} seconds')"
-                        cur.execute(_translate_query(
-                            "UPDATE email_notifications SET status = 'pending', retry_count = ?, error_message = ?, next_retry_at = " + retry_sql + " WHERE id = ?"
-                        ), (retry_count, error_text[:1000], email_id))
+                            cur.execute(_translate_query(
+                                "UPDATE email_notifications SET status = 'pending', retry_count = ?, error_message = ?, next_retry_at = " + retry_sql + " WHERE id = ?"
+                            ), (retry_count, error_text[:1000], email_id))
                         # Record the failure on the contact reply immediately so
                         # the admin sees "Email failed" and can retry; it is
                         # cleared to NULL when a later attempt succeeds.

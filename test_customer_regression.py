@@ -138,17 +138,38 @@ def count_pending_emails(recipient):
 def clear_pending_emails():
     """Remove pending test emails so a scenario's _process_email_queue() batch
     is not polluted by leftover rows from earlier scenarios (MariaDB strict
-    typing / batch errors). Test data only."""
+    typing / batch errors). Test data only.
+
+    Retries on transient MariaDB deadlocks (1213) and write-conflict errors
+    (1020) that can occur when the background email worker is concurrently
+    modifying the same table.
+    """
     from app import get_db_connection, _translate_query, _release_db_connection
-    conn = get_db_connection()
-    try:
-        cur = conn.cursor()
-        cur.execute(_translate_query(
-            "DELETE FROM email_notifications WHERE status = ?"
-        ), ('pending',))
-        conn.commit()
-    finally:
-        _release_db_connection(conn)
+    import time as _time
+    import pymysql
+    last_err = None
+    for attempt in range(3):
+        conn = get_db_connection()
+        try:
+            cur = conn.cursor()
+            cur.execute(_translate_query(
+                "DELETE FROM email_notifications WHERE status = ?"
+            ), ('pending',))
+            conn.commit()
+            return
+        except pymysql.err.OperationalError as exc:
+            last_err = exc
+            if exc.args[0] in (1213, 1020) and attempt < 2:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                _time.sleep(0.1 * (attempt + 1))
+                continue
+            raise
+        finally:
+            _release_db_connection(conn)
+    raise last_err
 
 
 def customer_dashboard_orders(client):
@@ -3637,6 +3658,189 @@ def test_bk_resend_no_false_sent():
         conn.close()
 
 
+def test_bl_resend_sends_user_agent_and_accept_headers():
+    """Resend request includes User-Agent and Accept headers (Issue 1)."""
+    print("\n=== Scenario BL: Resend User-Agent and Accept headers ===")
+    import app as app_module
+    from unittest.mock import patch
+    from app import (
+        send_email, _process_email_queue,
+        get_db_connection as _gdc, _translate_query as _tq,
+    )
+
+    app_module._email_worker_stop.set()
+    if app_module._email_worker_thread is not None:
+        app_module._email_worker_thread.join(timeout=5.0)
+    app_module._email_worker_stop.clear()
+    app_module._email_worker_thread = None
+
+    _configure_resend(app_module)
+    clear_pending_emails()
+    email = te.unique_email("custBL")
+    ok, err = send_email(email, "Resend headers test", "Body")
+    check("send_email queues successfully", ok is True, f"ok={ok}, err={err}")
+
+    conn = _gdc()
+    try:
+        cur = conn.cursor()
+        cur.execute(_tq(
+            "SELECT id FROM email_notifications WHERE recipient = ? ORDER BY created_at DESC LIMIT 1"
+        ), (email,))
+        row = cur.fetchone()
+        email_id = rget(row, 0, 'id') if row else None
+    finally:
+        conn.close()
+    check("Email queued", email_id is not None)
+
+    captured = {}
+    def mock_open(req, timeout=None):
+        # urllib lowercases header keys; build a case-insensitive lookup.
+        for _k, _v in req.header_items():
+            captured[_k.lower()] = _v
+        return _MockUrlopenResponse(200, b'{"id":"resend_msg_bl"}')
+
+    with patch('urllib.request.urlopen', mock_open):
+        _process_email_queue()
+
+    check("User-Agent header is Nisanho-Mailer/1.0",
+          captured.get("user-agent") == "Nisanho-Mailer/1.0",
+          f"User-Agent={captured.get('user-agent')}")
+    check("Accept header is application/json",
+          captured.get("accept") == "application/json",
+          f"Accept={captured.get('accept')}")
+    check("Authorization header present",
+          captured.get("authorization") == f"Bearer {app_module.RESEND_API_KEY}",
+          f"Authorization set={bool(captured.get('authorization'))}")
+    check("Content-Type header is application/json",
+          captured.get("content-type") == "application/json",
+          f"Content-Type={captured.get('content-type')}")
+    check("Idempotency-Key header present",
+          captured.get("idempotency-key") is not None,
+          f"Idempotency-Key={captured.get('idempotency-key')}")
+
+
+def test_bm_resend_failure_recorded_with_error_body():
+    """Resend failure records the actual error body (e.g. error code 1010)."""
+    print("\n=== Scenario BM: Resend failure error body recorded ===")
+    import app as app_module
+    from unittest.mock import patch
+    from app import (
+        send_email, _process_email_queue,
+        get_db_connection as _gdc, _translate_query as _tq,
+    )
+
+    app_module._email_worker_stop.set()
+    if app_module._email_worker_thread is not None:
+        app_module._email_worker_thread.join(timeout=5.0)
+    app_module._email_worker_stop.clear()
+    app_module._email_worker_thread = None
+
+    _configure_resend(app_module)
+    clear_pending_emails()
+    email = te.unique_email("custBM")
+    ok, err = send_email(email, "Resend failure body test", "Body")
+    check("send_email queues successfully", ok is True, f"ok={ok}, err={err}")
+
+    conn = _gdc()
+    try:
+        cur = conn.cursor()
+        cur.execute(_tq(
+            "SELECT id FROM email_notifications WHERE recipient = ? ORDER BY created_at DESC LIMIT 1"
+        ), (email,))
+        row = cur.fetchone()
+        email_id = rget(row, 0, 'id') if row else None
+    finally:
+        conn.close()
+    check("Email queued", email_id is not None)
+
+    error_body = b'{"error":"error code: 1010","message":"Unauthorized"}'
+    with patch('urllib.request.urlopen',
+               _make_mock_urlopen(403, error_body)):
+        _process_email_queue()
+
+    conn = _gdc()
+    try:
+        cur = conn.cursor()
+        cur.execute(_tq(
+            "SELECT status, retry_count, error_message FROM email_notifications WHERE id=?"
+        ), (email_id,))
+        row = cur.fetchone()
+        check("Status is pending for retry after 403",
+              row is not None and rget(row, 0, 'status') == 'pending', f"row={row}")
+        check("retry_count incremented",
+              row is not None and rget(row, 1, 'retry_count') == 1, f"row={row}")
+        check("Error body contains error code 1010",
+              row is not None and "1010" in (rget(row, 2, 'error_message') or ""),
+              f"error_message={rget(row, 2, 'error_message')}")
+    finally:
+        conn.close()
+
+
+def test_bn_postgresql_retry_timestamp_uses_python_datetime():
+    """PostgreSQL retry uses a Python datetime param, not the datetime() SQL function (Issue 2)."""
+    print("\n=== Scenario BN: PostgreSQL retry timestamp uses Python datetime ===")
+    import app as app_module
+    from unittest.mock import patch, MagicMock
+    from app import (
+        _process_email_queue,
+    )
+
+    app_module._email_worker_stop.set()
+    if app_module._email_worker_thread is not None:
+        app_module._email_worker_thread.join(timeout=5.0)
+    app_module._email_worker_stop.clear()
+    app_module._email_worker_thread = None
+
+    # Force PostgreSQL detection so the PostgreSQL retry branch is taken.
+    old_db_type = app_module._DB_TYPE
+    app_module._DB_TYPE = "postgresql"
+    app_module._USING_POSTGRESQL = True
+    app_module._USING_MARIADB_PYMYSQL = False
+
+    try:
+        # Fake DB connection + cursor.
+        executed = []
+        fake_cursor = MagicMock()
+        fake_cursor.description = []
+        def fake_execute(sql, params=()):
+            executed.append((sql, params))
+            return fake_cursor
+        fake_cursor.execute = fake_execute
+        fake_cursor.fetchall.return_value = [
+            {"id": 9992, "recipient": "custBN@example.com", "subject": "x", "body": "y",
+             "html_body": None, "retry_count": 0, "max_retries": 3,
+             "related_type": None, "related_id": None}
+        ]
+        fake_conn = MagicMock()
+        fake_conn.cursor.return_value = fake_cursor
+
+        with patch.object(app_module, 'get_db_connection', return_value=fake_conn), \
+             patch.object(app_module, '_release_db_connection', return_value=None), \
+             patch.object(app_module, '_send_one_email', return_value=(False, "SMTP refused")):
+            _process_email_queue()
+    finally:
+        app_module._DB_TYPE = old_db_type
+        app_module._USING_POSTGRESQL = False
+        app_module._USING_MARIADB_PYMYSQL = False
+
+    retry_updates = [e for e in executed
+                     if 'UPDATE email_notifications' in e[0]
+                     and "next_retry_at = %s" in e[0]
+                     and "status = 'pending'" in e[0]]
+    check("Retry UPDATE executed", len(retry_updates) >= 1, f"executed={[e[0] for e in executed]}")
+    if retry_updates:
+        sql, params = retry_updates[0]
+        check("Retry SQL does not use datetime() function",
+              'datetime(' not in sql,
+              f"sql={sql}")
+        check("Retry SQL uses parameterized next_retry_at",
+              'next_retry_at = %s' in sql,
+              f"sql={sql}")
+        check("Retry params include timezone-aware datetime",
+              any(hasattr(p, 'tzinfo') and p.tzinfo is not None for p in params),
+              f"params={params}")
+
+
 def test_bt_resend_sends_idempotency_key():
     """Resend sends a stable Idempotency-Key so retries cannot duplicate."""
     print("\n=== Scenario BT: Resend idempotency key ===")
@@ -4239,6 +4443,9 @@ def run_all_tests():
     test_bi_resend_missing_api_key()
     test_bj_resend_contact_reply_status_update()
     test_bk_resend_no_false_sent()
+    test_bl_resend_sends_user_agent_and_accept_headers()
+    test_bm_resend_failure_recorded_with_error_body()
+    test_bn_postgresql_retry_timestamp_uses_python_datetime()
     test_bl_worker_starts_on_ensure_email_system()
     test_bm_no_duplicate_worker_threads()
     test_bn_worker_restarts_after_death()
