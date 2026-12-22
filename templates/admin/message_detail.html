@@ -82,10 +82,10 @@
 
     <div class="card border-slate-700/40">
       <div class="card-header">
-        <h3 class="section-title"><i class="fa-solid fa-reply text-cyan-300"></i> Send Reply</h3>
+        <h3 class="section-title" id="send-reply"><i class="fa-solid fa-reply text-cyan-300"></i> Send Reply</h3>
       </div>
       <div class="card-body">
-        <form method="POST" action="{{ url_for('admin_message_reply', message_id=message.id) }}">
+        <form id="reply-form" method="POST" action="{{ url_for('admin_message_reply', message_id=message.id) }}">
           <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
           <div class="mb-4">
             <label class="label" for="reply_content">Reply Message</label>
@@ -93,12 +93,35 @@
             <p class="text-xs text-slate-500 mt-1">This will be sent to {{ message.email }} and saved in the conversation history.</p>
           </div>
           <div class="flex gap-2">
-            <button type="submit" class="btn-cyan px-6 py-2.5 rounded-lg font-semibold"><i class="fa-solid fa-paper-plane mr-2"></i>Send Reply</button>
+            <button type="submit" id="reply-submit-btn" class="btn-cyan px-6 py-2.5 rounded-lg font-semibold"><i class="fa-solid fa-paper-plane mr-2"></i>Send Reply</button>
+            <span id="reply-sending" class="hidden px-4 py-2.5 rounded-lg bg-slate-700 text-slate-300 font-semibold flex items-center gap-2"><i class="fa-solid fa-circle-notch fa-spin"></i> Sending...</span>
             <a href="{{ url_for('admin_messages') }}" class="btn-outline-cyan px-6 py-2.5 rounded-lg font-semibold">Cancel</a>
           </div>
+          <div id="reply-result" class="mt-3 hidden"></div>
         </form>
       </div>
     </div>
   </div>
-</div>
+
+<script>
+(function(){
+  const form = document.getElementById('reply-form');
+  const btn = document.getElementById('reply-submit-btn');
+  const sending = document.getElementById('reply-sending');
+  const result = document.getElementById('reply-result');
+  if (!form || !btn || !sending) return;
+
+  let submitted = false;
+  form.addEventListener('submit', function(){
+    if (submitted) return false;
+    submitted = true;
+    btn.disabled = true;
+    btn.classList.add('opacity-50', 'cursor-not-allowed');
+    btn.classList.remove('btn-cyan');
+    sending.classList.remove('hidden');
+    result.classList.add('hidden');
+    result.textContent = '';
+  });
+})();
+</script>
 {% endblock %}

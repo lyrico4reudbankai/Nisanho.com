@@ -31,7 +31,8 @@
             <td>{{ item.subject or '-' }}</td>
             <td class="whitespace-pre-wrap">{{ item.message }}</td>
             <td>
-              <a href="{{ url_for('admin_message_detail', message_id=item.id) }}" class="btn-cyan px-3 py-1.5 rounded-lg text-sm"><i class="fa-solid fa-eye mr-1"></i>View / Reply</a>
+              <a href="{{ url_for('admin_message_detail', message_id=item.id) }}" class="btn-outline-cyan px-3 py-1.5 rounded-lg text-sm"><i class="fa-solid fa-eye mr-1"></i>View</a>
+              <a href="{{ url_for('admin_message_detail', message_id=item.id) }}#send-reply" class="btn-cyan px-3 py-1.5 rounded-lg text-sm"><i class="fa-solid fa-reply mr-1"></i>Reply</a>
             </td>
           </tr>
           {% endfor %}

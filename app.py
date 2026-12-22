@@ -1564,13 +1564,17 @@ except Exception:
     app.logger.exception("Admin notifications schema init skipped at import")
 
 
-def send_email(to: str, subject: str, body: str, html: str = None) -> tuple[bool, str | None]:
+def send_email(to: str, subject: str, body: str, html: str = None, related_type: str = None, related_id: int = None) -> tuple[bool, str | None]:
     """Queue an email for background delivery via the email_notifications table.
 
     Returns (True, None) on successful enqueue, (False, error) on DB failure.
     This function never blocks on SMTP: the actual send is performed by the
     background email worker thread. SMTP timeouts cannot block web requests
     or exhaust worker threads.
+
+    related_type/related_id optionally link the queued email to another entity
+    (e.g. ('contact_reply', reply_id)) so the worker can update delivery
+    status on that entity after SMTP confirms.
     """
     # Ensure the email system is initialized (table + worker) before use.
     # This is required under Gunicorn (app:app) where main() is never called.
@@ -1587,19 +1591,19 @@ def send_email(to: str, subject: str, body: str, html: str = None) -> tuple[bool
                 cur.execute("""
                     INSERT INTO email_notifications
                         (recipient, subject, body, html_body, status, retry_count, max_retries,
-                         created_at, next_retry_at)
-                    VALUES (%s, %s, %s, %s, 'pending', 0, 3, NOW(), NOW())
+                         created_at, next_retry_at, related_type, related_id)
+                    VALUES (%s, %s, %s, %s, 'pending', 0, 3, NOW(), NOW(), %s, %s)
                     RETURNING id
-                """, (to, subject, body, html))
+                """, (to, subject, body, html, related_type, related_id))
                 row = cur.fetchone()
                 email_id = row[0] if row else None
             else:
                 cur.execute(_translate_query("""
                     INSERT INTO email_notifications
                         (recipient, subject, body, html_body, status, retry_count, max_retries,
-                         created_at, next_retry_at)
-                    VALUES (?, ?, ?, ?, 'pending', 0, 3, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-                """), (to, subject, body, html))
+                         created_at, next_retry_at, related_type, related_id)
+                    VALUES (?, ?, ?, ?, 'pending', 0, 3, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, ?, ?)
+                """), (to, subject, body, html, related_type, related_id))
                 email_id = cur.lastrowid
             conn.commit()
         except Exception:
@@ -1607,6 +1611,9 @@ def send_email(to: str, subject: str, body: str, html: str = None) -> tuple[bool
             raise
         finally:
             _release_db_connection(conn)
+        # Wake the background worker so delivery starts promptly (still in the
+        # background thread, not this request thread).
+        _email_worker_wake.set()
         return True, None
     except Exception as e:
         app.logger.exception(f"Failed to queue email for {to}")
@@ -1618,6 +1625,7 @@ def send_email(to: str, subject: str, body: str, html: str = None) -> tuple[bool
 # ----------------------------------------------------------------------
 _email_worker_thread = None
 _email_worker_stop = threading.Event()
+_email_worker_wake = threading.Event()
 
 
 def _send_one_email(conn, row) -> bool:
@@ -1642,7 +1650,8 @@ def _process_email_queue() -> None:
             now_sql = "NOW()" if is_using_postgresql() else "CURRENT_TIMESTAMP"
             if is_using_postgresql():
                 cur.execute(f"""
-                    SELECT id, recipient, subject, body, html_body, retry_count, max_retries
+                    SELECT id, recipient, subject, body, html_body, retry_count, max_retries,
+                           related_type, related_id
                     FROM email_notifications
                     WHERE status = 'pending' AND next_retry_at <= {now_sql}
                     ORDER BY created_at ASC
@@ -1650,7 +1659,8 @@ def _process_email_queue() -> None:
                 """)
             else:
                 cur.execute(_translate_query(f"""
-                    SELECT id, recipient, subject, body, html_body, retry_count, max_retries
+                    SELECT id, recipient, subject, body, html_body, retry_count, max_retries,
+                           related_type, related_id
                     FROM email_notifications
                     WHERE status = 'pending' AND next_retry_at <= {now_sql}
                     ORDER BY created_at ASC
@@ -1678,6 +1688,18 @@ def _process_email_queue() -> None:
                         cur.execute(_translate_query(
                             "UPDATE email_notifications SET status = 'sent', sent_at = CURRENT_TIMESTAMP WHERE id = ?"
                         ), (email_id,))
+                    # If this queued email is linked to a contact reply, mark the
+                    # reply as delivered once SMTP confirms (never before).
+                    if rec.get("related_type") == "contact_reply" and rec.get("related_id"):
+                        if is_using_postgresql():
+                            cur.execute(
+                                "UPDATE contact_message_replies SET email_sent = TRUE, email_sent_at = NOW(), email_error = NULL WHERE id = %s",
+                                (rec["related_id"],),
+                            )
+                        else:
+                            cur.execute(_translate_query(
+                                "UPDATE contact_message_replies SET email_sent = 1, email_sent_at = CURRENT_TIMESTAMP, email_error = NULL WHERE id = ?"
+                            ), (rec["related_id"],))
                 else:
                     retry_count = int(rec.get("retry_count") or 0) + 1
                     max_retries = int(rec.get("max_retries") or 3)
@@ -1692,6 +1714,18 @@ def _process_email_queue() -> None:
                                 "UPDATE email_notifications SET status = 'failed', error_message = ?, retry_count = ? WHERE id = ?"
                             ), (f"Max retries ({max_retries}) exceeded", retry_count, email_id))
                         app.logger.warning(f"Email {email_id} failed after {max_retries} retries")
+                        # Persist the failure on the contact reply so the admin
+                        # sees "Email failed" with the error and can retry.
+                        if rec.get("related_type") == "contact_reply" and rec.get("related_id"):
+                            if is_using_postgresql():
+                                cur.execute(
+                                    "UPDATE contact_message_replies SET email_error = %s WHERE id = %s",
+                                    (f"Max retries ({max_retries}) exceeded", rec["related_id"]),
+                                )
+                            else:
+                                cur.execute(_translate_query(
+                                    "UPDATE contact_message_replies SET email_error = ? WHERE id = ?"
+                                ), (f"Max retries ({max_retries}) exceeded", rec["related_id"]))
                     else:
                         backoff = min(60, 2 ** retry_count)
                         # MariaDB / SQLite: the retry expression is SQL, not a
@@ -1705,6 +1739,19 @@ def _process_email_queue() -> None:
                         cur.execute(_translate_query(
                             "UPDATE email_notifications SET status = 'pending', retry_count = ?, error_message = ?, next_retry_at = " + retry_sql + " WHERE id = ?"
                         ), (retry_count, "SMTP send attempt failed", email_id))
+                        # Record the failure on the contact reply immediately so
+                        # the admin sees "Email failed" and can retry; it is
+                        # cleared to NULL when a later attempt succeeds.
+                        if rec.get("related_type") == "contact_reply" and rec.get("related_id"):
+                            if is_using_postgresql():
+                                cur.execute(
+                                    "UPDATE contact_message_replies SET email_error = %s WHERE id = %s",
+                                    ("SMTP send attempt failed", rec["related_id"]),
+                                )
+                            else:
+                                cur.execute(_translate_query(
+                                    "UPDATE contact_message_replies SET email_error = ? WHERE id = ?"
+                                ), ("SMTP send attempt failed", rec["related_id"]))
             conn.commit()
         except Exception:
             conn.rollback()
@@ -1716,9 +1763,15 @@ def _process_email_queue() -> None:
 
 
 def _email_worker_loop() -> None:
-    """Background worker loop: process pending emails every 10 seconds."""
+    """Background worker loop: process pending emails every 10 seconds,
+    or immediately when woken by send_email(). SMTP sends happen in this
+    background thread, never in the HTTP request thread."""
     while not _email_worker_stop.is_set():
-        _email_worker_stop.wait(10.0)
+        # Wait up to 10s, or return immediately when send_email() sets the wake flag.
+        _email_worker_wake.wait(10.0)
+        _email_worker_wake.clear()
+        if _email_worker_stop.is_set():
+            break
         _process_email_queue()
 
 
@@ -3615,8 +3668,8 @@ def admin_message_reply(message_id):
         f"<p>Best regards,<br>Nisanho Logistics Team</p>"
     )
 
-    # Save reply first (email pending), then send via SMTP synchronously.
-    # SMTP must confirm before we report success to the admin.
+    # Save reply first (email pending), then queue delivery via the durable
+    # background email worker. SMTP never blocks this HTTP request.
     try:
         reply_id = _save_contact_reply(message_id, admin_id, reply_content)
     except Exception:
@@ -3624,11 +3677,17 @@ def admin_message_reply(message_id):
         flash("Failed to save reply. Please try again.", "error")
         return redirect(url_for("admin_message_detail", message_id=message_id))
 
-    # Send email synchronously via SMTP; only report success if confirmed.
-    if _deliver_contact_reply_email_sync(reply_id, customer_email, subject, body, html_body):
-        flash("Reply sent successfully by email.", "success")
+    # Queue the email for background delivery (links to this reply so the
+    # worker can mark email_sent/email_error once SMTP confirms).
+    queued, queue_err = send_email(
+        customer_email, subject, body, html_body,
+        related_type="contact_reply", related_id=reply_id,
+    )
+    if queued:
+        flash("Reply saved. Email delivery queued (background worker will send).", "info")
     else:
-        flash("Reply saved but email delivery failed. You can retry from the message detail page.", "warning")
+        app.logger.exception(f"Failed to queue contact reply email for message {message_id}: {queue_err}")
+        flash("Reply saved, but email could not be queued for delivery.", "warning")
 
     return redirect(url_for("admin_message_detail", message_id=message_id))
 
@@ -3710,11 +3769,18 @@ def admin_message_reply_retry(message_id, reply_id):
         f"<p>Best regards,<br>Nisanho Logistics Team</p>"
     )
 
-    # Send retry email synchronously via SMTP; only report success if confirmed.
-    if _deliver_contact_reply_email_sync(reply_id, customer_email, subject, body, html_body):
-        flash("Retry email sent successfully.", "success")
+    # Queue retry email via the durable background worker instead of blocking
+    # on SMTP. Reuses the existing reply row (email_sent stays FALSE until
+    # the worker confirms delivery).
+    queued, queue_err = send_email(
+        customer_email, subject, body, html_body,
+        related_type="contact_reply", related_id=reply_id,
+    )
+    if queued:
+        flash("Retry email queued for delivery (background worker will send).", "info")
     else:
-        flash("Retry email delivery failed. Check the error details below.", "warning")
+        app.logger.exception(f"Failed to queue contact reply retry email for reply {reply_id}: {queue_err}")
+        flash("Retry email could not be queued for delivery.", "warning")
 
     return redirect(url_for("admin_message_detail", message_id=message_id))
 
