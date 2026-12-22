@@ -25,9 +25,9 @@
     <div class="mb-6">
       <h3 class="section-title"><i class="fa-solid fa-comments text-cyan-300"></i> Conversation History</h3>
       {% if replies %}
-      <div class="space-y-4">
+      <div class="space-y-4" id="replies-list">
         {% for r in replies %}
-        <div class="card bg-slate-800/40 border-slate-700/40">
+        <div class="card bg-slate-800/40 border-slate-700/40" id="reply-{{ r.id }}">
           <div class="card-body p-4">
             <div class="flex items-start gap-3">
               <div class="w-10 h-10 rounded-full bg-cyan-600/20 flex items-center justify-center flex-shrink-0">
@@ -37,19 +37,21 @@
                 <div class="flex items-baseline gap-2 mb-2">
                   <span class="font-semibold text-slate-100">{{ r.admin_name or r.admin_email }}</span>
                   <span class="text-xs text-slate-500">{{ r.created_at|datetimeformat }}</span>
-                  {% if r.email_sent %}
-                  <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs bg-emerald-900/40 text-emerald-300 border border-emerald-400/30">
-                    <i class="fa-solid fa-paper-plane"></i> Email sent
+                  <span id="reply-{{ r.id }}-status" class="ml-2">
+                    {% if r.email_sent %}
+                    <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs bg-emerald-900/40 text-emerald-300 border border-emerald-400/30">
+                      <i class="fa-solid fa-paper-plane"></i> Email sent
+                    </span>
+                    {% elif r.email_error %}
+                    <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs bg-rose-900/40 text-rose-300 border border-rose-400/30">
+                      <i class="fa-solid fa-triangle-exclamation"></i> Email failed
+                    </span>
+                    {% else %}
+                    <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs bg-amber-900/40 text-amber-300 border border-amber-400/30">
+                      <i class="fa-solid fa-clock"></i> Pending delivery
+                    </span>
+                    {% endif %}
                   </span>
-                  {% elif r.email_error %}
-                  <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs bg-rose-900/40 text-rose-300 border border-rose-400/30">
-                    <i class="fa-solid fa-triangle-exclamation"></i> Email failed
-                  </span>
-                  {% else %}
-                  <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs bg-amber-900/40 text-amber-300 border border-amber-400/30">
-                    <i class="fa-solid fa-clock"></i> Pending
-                  </span>
-                  {% endif %}
                 </div>
                 <div class="whitespace-pre-wrap text-slate-300">{{ r.reply_content }}</div>
                 {% if r.email_error %}
@@ -102,6 +104,7 @@
       </div>
     </div>
   </div>
+</div>
 
 <script>
 (function(){
@@ -109,8 +112,12 @@
   const btn = document.getElementById('reply-submit-btn');
   const sending = document.getElementById('reply-sending');
   const result = document.getElementById('reply-result');
+  const repliesList = document.getElementById('replies-list');
+  const messageId = {{ message.id }};
+
   if (!form || !btn || !sending) return;
 
+  // --- Double-submit prevention + "Sending..." state ---
   let submitted = false;
   form.addEventListener('submit', function(){
     if (submitted) return false;
@@ -122,6 +129,82 @@
     result.classList.add('hidden');
     result.textContent = '';
   });
+
+  // --- Auto-refresh delivery status for pending replies ---
+  function statusBadge(sent, error) {
+    if (sent) {
+      return '<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs bg-emerald-900/40 text-emerald-300 border border-emerald-400/30"><i class="fa-solid fa-paper-plane"></i> Email sent</span>';
+    }
+    if (error) {
+      return '<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs bg-rose-900/40 text-rose-300 border border-rose-400/30"><i class="fa-solid fa-triangle-exclamation"></i> Email failed</span>';
+    }
+    return '<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs bg-amber-900/40 text-amber-300 border border-amber-400/30"><i class="fa-solid fa-clock"></i> Pending delivery</span>';
+  }
+
+  async function refreshDeliveryStatus() {
+    if (!repliesList) return;
+    try {
+      const r = await fetch('/api/admin/messages/' + messageId + '/replies', {
+        headers: { 'Accept': 'application/json', 'X-CSRFToken': document.querySelector('meta[name="csrf-token"]').content }
+      });
+      const d = await r.json();
+      if (!d || !d.ok || !d.replies) return;
+      let anyPending = false;
+      d.replies.forEach(rep => {
+        const el = document.getElementById('reply-' + rep.id);
+        const statusEl = document.getElementById('reply-' + rep.id + '-status');
+        if (!el || !statusEl) return;
+        if (rep.email_sent) {
+          statusEl.innerHTML = '<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs bg-emerald-900/40 text-emerald-300 border border-emerald-400/30"><i class="fa-solid fa-paper-plane"></i> Email sent</span>';
+          // Remove retry form if present (delivery succeeded)
+          const retryForm = el.querySelector('form[action*="/retry/"]');
+          if (retryForm) retryForm.remove();
+          const errorBox = el.querySelector('.bg-rose-900/20');
+          if (errorBox) errorBox.remove();
+        } else if (rep.email_error) {
+          statusEl.innerHTML = '<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs bg-rose-900/40 text-rose-300 border border-rose-400/30"><i class="fa-solid fa-triangle-exclamation"></i> Email failed</span>';
+          anyPending = true;
+          // Add/update error box
+          let errorBox = el.querySelector('.bg-rose-900/20');
+          if (!errorBox) {
+            errorBox = document.createElement('div');
+            errorBox.className = 'mt-2 text-xs text-rose-300 bg-rose-900/20 p-2 rounded border border-rose-400/30';
+            const contentDiv = el.querySelector('.flex-1');
+            if (contentDiv) contentDiv.appendChild(errorBox);
+          }
+          errorBox.innerHTML = '<strong>Email error:</strong> ' + rep.email_error;
+          // Add/replace retry button
+          let retryDiv = el.querySelector('.mt-3 > form');
+          if (!retryDiv) {
+            retryDiv = document.createElement('div');
+            retryDiv.className = 'mt-3';
+            const contentDiv = el.querySelector('.flex-1');
+            if (contentDiv) contentDiv.appendChild(retryDiv);
+          }
+          retryDiv.innerHTML = '<form method="POST" action="/admin/messages/' + messageId + '/retry/' + rep.id + '" class="inline"><input type="hidden" name="csrf_token" value="' + (document.querySelector('meta[name="csrf-token"]').content || '') + '"><button type="submit" class="btn-outline-cyan px-3 py-1.5 rounded-lg text-sm"><i class="fa-solid fa-rotate-right mr-1"></i>Retry Email</button></form>';
+        } else {
+          statusEl.innerHTML = '<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs bg-amber-900/40 text-amber-300 border border-amber-400/30"><i class="fa-solid fa-clock"></i> Pending delivery</span>';
+          anyPending = true;
+        }
+      });
+      // Keep polling only while something is still pending
+      if (anyPending) {
+        setTimeout(refreshDeliveryStatus, 5000);
+      }
+    } catch (e) {
+      // Silently retry on failure
+      setTimeout(refreshDeliveryStatus, 5000);
+    }
+  }
+
+  // Start polling if any reply is pending
+  const hasPending = Array.from(repliesList ? repliesList.querySelectorAll('[id^="reply-"]') : []).some(el => {
+    const s = el.querySelector('[id$="-status"]');
+    return s && s.textContent.includes('Pending');
+  });
+  if (hasPending) {
+    refreshDeliveryStatus();
+  }
 })();
 </script>
 {% endblock %}

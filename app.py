@@ -1632,8 +1632,10 @@ def _send_one_email(conn, row) -> bool:
     """Send a single queued email via Flask-Mail. Returns True on success."""
     try:
         with app.app_context():
+            default_sender = app.config.get('MAIL_DEFAULT_SENDER') or app.config.get('MAIL_USERNAME')
             msg = Message(subject=row["subject"], recipients=[row["recipient"]],
-                          body=row["body"], html=row.get("html_body"))
+                          body=row["body"], html=row.get("html_body"),
+                          sender=default_sender)
             mail.send(msg)
         return True
     except Exception as exc:
@@ -1815,29 +1817,6 @@ def _update_contact_reply_email_status(reply_id, sent, error):
         app.logger.exception(f"Failed to update reply email status for reply {reply_id}")
     finally:
         _release_db_connection(conn)
-
-
-def _deliver_contact_reply_email_sync(reply_id, to, subject, body, html_body):
-    """Send a contact-reply email synchronously via SMTP.
-
-    Returns True if SMTP accepted the message, False otherwise.
-    Updates contact_message_replies.email_sent / email_error / email_sent_at.
-    SMTP confirmation is required before returning True.
-    """
-    try:
-        email_msg = Message(
-            subject=subject,
-            recipients=[to],
-            body=body,
-            html=html_body,
-        )
-        mail.send(email_msg)
-        _update_contact_reply_email_status(reply_id, True, None)
-        return True
-    except Exception as exc:  # noqa: BLE001
-        app.logger.exception(f"Failed to send contact reply email to {to}")
-        _update_contact_reply_email_status(reply_id, False, str(exc))
-        return False
 
 
 def _save_contact_reply(message_id, admin_id, reply_content):
@@ -4638,6 +4617,28 @@ def api_admin_contact_notifications_read_all():
     updated = mark_all_contact_inquiries_read(admin_id)
     count = get_contact_inquiry_unread_count(admin_id)
     return jsonify({'ok': True, 'updated': updated, 'unread_count': count})
+
+
+# ----------------------------------------------------------------------
+# Contact reply delivery status API (for frontend auto-refresh)
+# ----------------------------------------------------------------------
+@app.route('/api/admin/messages/<int:message_id>/replies', methods=['GET'])
+@login_required
+def api_admin_message_replies(message_id):
+    """Return delivery status for all replies to a contact message."""
+    replies = fetch_all(
+        _translate_query("""
+            SELECT r.id, r.reply_content, r.email_sent, r.email_error,
+                   r.email_sent_at, r.created_at,
+                   u.email AS admin_email, u.full_name AS admin_name
+            FROM contact_message_replies r
+            LEFT JOIN admin_users u ON u.id = r.admin_id
+            WHERE r.contact_message_id = ?
+            ORDER BY r.created_at ASC
+        """),
+        (message_id,),
+    )
+    return jsonify({'ok': True, 'replies': replies})
 
 
 # ----------------------------------------------------------------------
