@@ -771,9 +771,11 @@ def init_sqlite_db():
                 email TEXT NOT NULL,
                 subject TEXT,
                 message TEXT NOT NULL,
+                is_read INTEGER NOT NULL DEFAULT 0,
                 created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        cur.execute("ALTER TABLE contact_messages ADD COLUMN IF NOT EXISTS is_read INTEGER NOT NULL DEFAULT 0")
         # Conversations
         cur.execute("""
             CREATE TABLE IF NOT EXISTS conversations (
@@ -801,6 +803,21 @@ def init_sqlite_db():
                 FOREIGN KEY (conversation_id) REFERENCES conversations(id)
             )
         """)
+        # Contact inquiry notifications (separate from customer chat notifications)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS contact_inquiry_notifications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                contact_message_id INTEGER NOT NULL,
+                admin_id INTEGER NOT NULL,
+                notification_content TEXT NOT NULL,
+                is_read INTEGER NOT NULL DEFAULT 0,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                read_at DATETIME,
+                FOREIGN KEY (contact_message_id) REFERENCES contact_messages(id)
+            )
+        """)
+        cur.execute("CREATE INDEX IF NOT EXISTS IX_contact_inquiry_notifications_admin_unread ON contact_inquiry_notifications(admin_id, is_read)")
+        cur.execute("CREATE INDEX IF NOT EXISTS IX_contact_inquiry_notifications_created ON contact_inquiry_notifications(created_at)")
         # Admin notifications
         cur.execute("""
             CREATE TABLE IF NOT EXISTS admin_notifications (
@@ -892,6 +909,23 @@ def init_admin_notifications_table():
         try:
             conn = get_db_connection()
             cur = conn.cursor()
+            # Ensure contact_messages has is_read column for MariaDB
+            cur.execute(_translate_query("ALTER TABLE contact_messages ADD COLUMN IF NOT EXISTS is_read TINYINT(1) NOT NULL DEFAULT 0"))
+            # Contact inquiry notifications (separate from customer chat notifications)
+            cur.execute(_translate_query("""
+                CREATE TABLE IF NOT EXISTS contact_inquiry_notifications (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    contact_message_id INT NOT NULL,
+                    admin_id INT NOT NULL,
+                    notification_content TEXT NOT NULL,
+                    is_read TINYINT(1) NOT NULL DEFAULT 0,
+                    created_at DATETIME NOT NULL DEFAULT NOW(),
+                    read_at DATETIME NULL,
+                    FOREIGN KEY (contact_message_id) REFERENCES contact_messages(id)
+                )
+            """))
+            cur.execute(_translate_query("CREATE INDEX IF NOT EXISTS IX_contact_inquiry_notifications_admin_unread ON contact_inquiry_notifications(admin_id, is_read)"))
+            cur.execute(_translate_query("CREATE INDEX IF NOT EXISTS IX_contact_inquiry_notifications_created ON contact_inquiry_notifications(created_at)"))
             cur.execute(_translate_query("""
                 CREATE TABLE IF NOT EXISTS admin_notifications (
                     id INT AUTO_INCREMENT PRIMARY KEY,
@@ -1025,9 +1059,11 @@ def init_admin_notifications_table():
                     email TEXT NOT NULL,
                     subject TEXT NULL,
                     message TEXT NOT NULL,
+                    is_read BOOLEAN NOT NULL DEFAULT FALSE,
                     created_at TIMESTAMP NOT NULL DEFAULT NOW()
                 )
             """)
+            cur.execute(_translate_query("ALTER TABLE contact_messages ADD COLUMN IF NOT EXISTS is_read BOOLEAN NOT NULL DEFAULT FALSE"))
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS conversations (
                     id SERIAL PRIMARY KEY,
@@ -1064,6 +1100,19 @@ def init_admin_notifications_table():
                     read_at TIMESTAMP NULL
                 )
             """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS contact_inquiry_notifications (
+                    id SERIAL PRIMARY KEY,
+                    contact_message_id INTEGER NOT NULL REFERENCES contact_messages(id),
+                    admin_id INTEGER NOT NULL REFERENCES admin_users(id),
+                    notification_content TEXT NOT NULL,
+                    is_read BOOLEAN NOT NULL DEFAULT FALSE,
+                    created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+                    read_at TIMESTAMP NULL
+                )
+            """)
+            cur.execute(_translate_query("CREATE INDEX IF NOT EXISTS IX_contact_inquiry_notifications_admin_unread ON contact_inquiry_notifications(admin_id, is_read)"))
+            cur.execute(_translate_query("CREATE INDEX IF NOT EXISTS IX_contact_inquiry_notifications_created ON contact_inquiry_notifications(created_at)"))
             # Email notification queue: durable queue for outbound emails
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS email_notifications (
@@ -1130,6 +1179,45 @@ def create_admin_notification(admin_id: int, customer_id: int, message_id: int, 
             _release_db_connection(conn)
 
 
+def create_contact_inquiry_notifications_bulk(admin_ids, contact_message_id: int, content: str):
+    """Insert one contact inquiry notification per admin on a single connection."""
+    if not admin_ids:
+        return 0
+    conn = None
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        params = [(cid, aid, content) for aid in admin_ids]
+        if is_using_postgresql():
+            cur.executemany(
+                """
+                INSERT INTO contact_inquiry_notifications (contact_message_id, admin_id, notification_content, created_at)
+                VALUES (%s, %s, %s, NOW())
+                """,
+                params,
+            )
+        else:
+            cur.executemany(
+                _translate_query(
+                    """
+                    INSERT INTO contact_inquiry_notifications (contact_message_id, admin_id, notification_content, created_at)
+                    VALUES (?, ?, ?, GETDATE())
+                    """
+                ),
+                params,
+            )
+        conn.commit()
+        return len(params)
+    except Exception:
+        if conn:
+            conn.rollback()
+        app.logger.exception("Failed to create contact inquiry notifications (bulk)")
+        return 0
+    finally:
+        if conn:
+            _release_db_connection(conn)
+
+
 def create_admin_notifications_bulk(admin_ids, customer_id: int, message_id: int, content: str, notif_type: str = "new_message"):
     """Insert one admin notification per admin on a single connection."""
     if not admin_ids:
@@ -1163,6 +1251,111 @@ def create_admin_notifications_bulk(admin_ids, customer_id: int, message_id: int
         if conn:
             conn.rollback()
         app.logger.exception("Failed to create admin notifications (bulk)")
+        return 0
+    finally:
+        if conn:
+            _release_db_connection(conn)
+
+
+def get_contact_inquiry_notifications(admin_id: int, limit: int = 100):
+    """Get contact inquiry notifications for an admin, newest first."""
+    conn = None
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        if is_using_postgresql():
+            cur.execute("""
+                SELECT n.id, n.contact_message_id, n.notification_content, n.is_read, n.created_at, n.read_at,
+                       cm.full_name, cm.email, cm.subject
+                FROM contact_inquiry_notifications n
+                JOIN contact_messages cm ON cm.id = n.contact_message_id
+                WHERE n.admin_id = %s
+                ORDER BY n.created_at DESC, n.id DESC
+                LIMIT %s
+            """, (admin_id, limit))
+        else:
+            cur.execute(_translate_query("""
+                SELECT n.id, n.contact_message_id, n.notification_content, n.is_read, n.created_at, n.read_at,
+                       cm.full_name, cm.email, cm.subject
+                FROM contact_inquiry_notifications n
+                JOIN contact_messages cm ON cm.id = n.contact_message_id
+                WHERE n.admin_id = ?
+                ORDER BY n.created_at DESC, n.id DESC
+                LIMIT ?
+            """), (admin_id, limit))
+        rows = cur.fetchall()
+        return [{
+            'id': r[0], 'contact_message_id': r[1], 'notification_content': r[2],
+            'is_read': bool(r[3]),
+            'created_at': r[4], 'read_at': r[5],
+            'full_name': r[6], 'email': r[7], 'subject': r[8],
+        } for r in rows]
+    except Exception:
+        app.logger.exception("Failed to load contact inquiry notifications")
+        return []
+    finally:
+        if conn:
+            _release_db_connection(conn)
+
+
+def get_contact_inquiry_unread_count(admin_id: int) -> int:
+    """Get unread contact inquiry notification count for an admin."""
+    conn = None
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        if is_using_postgresql():
+            cur.execute("SELECT COUNT(1) AS cnt FROM contact_inquiry_notifications WHERE admin_id = %s AND is_read = FALSE", (admin_id,))
+        else:
+            cur.execute(_translate_query("SELECT COUNT(1) AS cnt FROM contact_inquiry_notifications WHERE admin_id = ? AND is_read = 0"), (admin_id,))
+        row = cur.fetchone()
+        return int(row[0]) if row else 0
+    except Exception:
+        app.logger.exception("Failed to get contact inquiry unread count")
+        return 0
+    finally:
+        if conn:
+            _release_db_connection(conn)
+
+
+def mark_contact_inquiry_notification_read(admin_id: int, notification_id: int) -> bool:
+    """Mark a single contact inquiry notification as read."""
+    conn = None
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        if is_using_postgresql():
+            cur.execute("UPDATE contact_inquiry_notifications SET is_read = TRUE, read_at = NOW() WHERE id = %s AND admin_id = %s", (notification_id, admin_id))
+        else:
+            cur.execute(_translate_query("UPDATE contact_inquiry_notifications SET is_read = 1, read_at = GETDATE() WHERE id = ? AND admin_id = ?"), (notification_id, admin_id))
+        conn.commit()
+        return cur.rowcount > 0
+    except Exception:
+        if conn:
+            conn.rollback()
+        app.logger.exception("Failed to mark contact inquiry notification as read")
+        return False
+    finally:
+        if conn:
+            _release_db_connection(conn)
+
+
+def mark_all_contact_inquiries_read(admin_id: int) -> int:
+    """Mark all contact inquiry notifications as read for an admin."""
+    conn = None
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        if is_using_postgresql():
+            cur.execute("UPDATE contact_inquiry_notifications SET is_read = TRUE, read_at = NOW() WHERE admin_id = %s AND is_read = FALSE", (admin_id,))
+        else:
+            cur.execute(_translate_query("UPDATE contact_inquiry_notifications SET is_read = 1, read_at = GETDATE() WHERE admin_id = ? AND is_read = 0"), (admin_id,))
+        conn.commit()
+        return cur.rowcount
+    except Exception:
+        if conn:
+            conn.rollback()
+        app.logger.exception("Failed to mark all contact inquiries as read")
         return 0
     finally:
         if conn:
@@ -2636,6 +2829,21 @@ def api_create_contact_message():
                 (payload["full_name"], payload["email"], payload["subject"], payload["message"]),
             )
         conn.commit()
+        # Notify admins about the new contact inquiry (separate notification system)
+        try:
+            msg_id = cur.lastrowid if not is_using_postgresql() else None
+            if is_using_postgresql():
+                # For PostgreSQL, re-select the inserted row id
+                cur2 = conn.cursor()
+                cur2.execute("SELECT id FROM contact_messages ORDER BY created_at DESC, id DESC LIMIT 1")
+                row = cur2.fetchone()
+                msg_id = row[0] if row else None
+            admin_ids = [a[0] for a in fetch_all("SELECT id FROM admin_users")]
+            if msg_id and admin_ids:
+                create_contact_inquiry_notifications_bulk(admin_ids, msg_id,
+                    f"New contact inquiry submitted.")
+        except Exception:
+            app.logger.exception("Failed to create contact inquiry notification.")
         return jsonify({"ok": True}), 201
     except Exception:
         if conn:
@@ -2725,12 +2933,20 @@ def admin_dashboard():
         """
     )
     customers = fetch_one("SELECT COUNT(*) AS c FROM dbo.customers")["c"]
+    contact_unread_row = None
+    if table_exists('contact_messages'):
+        contact_unread_row = fetch_one(
+            "SELECT COUNT(1) AS cnt FROM contact_messages WHERE is_read = 0" if not is_using_postgresql()
+            else "SELECT COUNT(1) AS cnt FROM contact_messages WHERE is_read = FALSE"
+        )
+    contact_unread = int((contact_unread_row or {}).get('cnt') or 0) if contact_unread_row is not None else 0
     stats = {
         "total": row["total"] if row else 0,
         "pending": row["pending"] if row else 0,
         "approved": row["approved"] if row else 0,
         "rejected": row["rejected"] if row else 0,
         "customers": customers,
+        "contact_unread": contact_unread,
     }
     recent_orders = fetch_all(
         """
@@ -3178,7 +3394,7 @@ def admin_messages():
         like = f"%{q}%"
         messages = fetch_all(
             """
-            SELECT TOP 250 id, full_name, email, subject, message, created_at
+            SELECT TOP 250 id, full_name, email, subject, message, is_read, created_at
             FROM dbo.contact_messages
             WHERE full_name LIKE ? OR email LIKE ? OR subject LIKE ? OR message LIKE ?
             ORDER BY created_at DESC, id DESC
@@ -3188,7 +3404,7 @@ def admin_messages():
     else:
         messages = fetch_all(
             """
-            SELECT TOP 250 id, full_name, email, subject, message, created_at
+            SELECT TOP 250 id, full_name, email, subject, message, is_read, created_at
             FROM dbo.contact_messages
             ORDER BY created_at DESC, id DESC
             """
@@ -3200,10 +3416,27 @@ def admin_messages():
 @login_required
 def admin_message_detail(message_id):
     """View contact message detail and reply history."""
+    # Mark as read when viewed
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        if is_using_postgresql():
+            cur.execute("UPDATE contact_messages SET is_read = TRUE WHERE id = %s", (message_id,))
+        else:
+            cur.execute(_translate_query("UPDATE contact_messages SET is_read = 1 WHERE id = ?"), (message_id,))
+        conn.commit()
+    except Exception:
+        app.logger.exception("Failed to mark contact message as read")
+        if conn:
+            conn.rollback()
+    finally:
+        if conn:
+            _release_db_connection(conn)
+
     # Get the original message
     msg = fetch_one(
         _translate_query(
-            "SELECT id, full_name, email, subject, message, created_at FROM contact_messages WHERE id = ?"
+            "SELECT id, full_name, email, subject, message, is_read, created_at FROM contact_messages WHERE id = ?"
         ),
         (message_id,),
     )
@@ -4036,6 +4269,19 @@ def api_admin_chat_unread():
     return jsonify({'ok': True, 'count': int((row or {}).get('cnt') or 0)})
 
 
+@app.route('/api/admin/contact/unread-count')
+@login_required
+def api_admin_contact_unread():
+    if table_exists('contact_messages'):
+        if is_using_postgresql():
+            row = fetch_one("SELECT COUNT(1) AS cnt FROM contact_messages WHERE is_read = FALSE")
+        else:
+            row = fetch_one("SELECT COUNT(1) AS cnt FROM contact_messages WHERE is_read = 0")
+    else:
+        row = {'cnt': 0}
+    return jsonify({'ok': True, 'count': int((row or {}).get('cnt') or 0)})
+
+
 @app.route('/api/chat/customer/unread-count')
 @customer_required
 def api_customer_chat_unread():
@@ -4193,6 +4439,40 @@ def api_admin_notifications_read_all():
     admin_id = session.get('admin_id')
     updated = mark_all_admin_notifications_read(admin_id)
     count = get_admin_notification_unread_count(admin_id)
+    return jsonify({'ok': True, 'updated': updated, 'unread_count': count})
+
+
+@app.route('/api/admin/contact/notifications', methods=['GET'])
+@login_required
+def api_admin_contact_notifications():
+    admin_id = session.get('admin_id')
+    notifications = get_contact_inquiry_notifications(admin_id, limit=100)
+    return jsonify({'ok': True, 'notifications': notifications})
+
+
+@app.route('/api/admin/contact/notifications/unread-count', methods=['GET'])
+@login_required
+def api_admin_contact_notifications_unread():
+    admin_id = session.get('admin_id')
+    count = get_contact_inquiry_unread_count(admin_id)
+    return jsonify({'ok': True, 'count': count})
+
+
+@app.route('/api/admin/contact/notifications/<int:notification_id>/read', methods=['POST'])
+@login_required
+def api_admin_contact_notification_read(notification_id):
+    admin_id = session.get('admin_id')
+    ok = mark_contact_inquiry_notification_read(admin_id, notification_id)
+    count = get_contact_inquiry_unread_count(admin_id)
+    return jsonify({'ok': ok, 'unread_count': count})
+
+
+@app.route('/api/admin/contact/notifications/read-all', methods=['POST'])
+@login_required
+def api_admin_contact_notifications_read_all():
+    admin_id = session.get('admin_id')
+    updated = mark_all_contact_inquiries_read(admin_id)
+    count = get_contact_inquiry_unread_count(admin_id)
     return jsonify({'ok': True, 'updated': updated, 'unread_count': count})
 
 

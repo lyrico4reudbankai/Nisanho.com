@@ -23,7 +23,11 @@
           {% for item in messages %}
           <tr>
             <td class="text-sm">{{ item.created_at|datetimeformat }}</td>
-            <td><div class="font-medium">{{ item.full_name }}</div><a class="text-cyan-300 hover:underline text-sm" href="mailto:{{ item.email }}">{{ item.email }}</a></td>
+            <td>
+              {% if not item.is_read %}<span class="inline-flex items-center justify-center min-w-[1.25rem] h-5 px-1.5 rounded-full bg-orange-500 text-white text-xs font-bold mb-1" title="Unread"></span>{% endif %}
+              <div class="font-medium">{{ item.full_name }}</div>
+              <a class="text-cyan-300 hover:underline text-sm" href="mailto:{{ item.email }}">{{ item.email }}</a>
+            </td>
             <td>{{ item.subject or '-' }}</td>
             <td class="whitespace-pre-wrap">{{ item.message }}</td>
             <td>

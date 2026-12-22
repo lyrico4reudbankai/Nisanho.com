@@ -14,7 +14,7 @@
       <a href="{{ url_for('admin_dashboard') }}" class="nav-link {% if request.endpoint=='admin_dashboard' %}active{% endif %}"><i class="fa-solid fa-chart-pie icon-w"></i> Dashboard</a>
       <a href="{{ url_for('admin_orders') }}" class="nav-link {% if request.endpoint in ['admin_orders','admin_order_details'] %}active{% endif %}"><i class="fa-solid fa-boxes-stacked icon-w"></i> Orders</a>
       <a href="{{ url_for('admin_customers') }}" class="nav-link {% if request.endpoint in ['admin_customers','admin_customer_details'] %}active{% endif %}"><i class="fa-solid fa-users icon-w"></i> Customers</a>
-      <a href="{{ url_for('admin_messages') }}" class="nav-link {% if request.endpoint == 'admin_messages' %}active{% endif %}"><i class="fa-solid fa-envelope icon-w"></i> Messages</a>
+      <a href="{{ url_for('admin_messages') }}" class="nav-link {% if request.endpoint == 'admin_messages' %}active{% endif %}"><i class="fa-solid fa-envelope icon-w"></i> Contact Inquiries <span id="admin-contact-badge" class="hidden ml-2 inline-flex items-center justify-center min-w-[1.25rem] h-5 px-1.5 rounded-full bg-orange-500 text-white text-xs font-bold">0</span></a>
       <a href="{{ url_for('admin_chat') }}" class="nav-link {% if request.endpoint == 'admin_chat' %}active{% endif %}"><i class="fa-solid fa-comments icon-w"></i> Live Chat <span id="admin-chat-badge" class="hidden ml-2 inline-flex items-center justify-center min-w-[1.25rem] h-5 px-1.5 rounded-full bg-orange-500 text-white text-xs font-bold">0</span></a>
       <a href="{{ url_for('admin_health') }}" class="nav-link {% if request.endpoint == 'admin_health' %}active{% endif %}"><i class="fa-solid fa-heartbeat icon-w"></i> System Health</a>
       <a href="{{ url_for('customer_home') }}" class="nav-link"><i class="fa-solid fa-globe icon-w"></i> Customer Site</a>
@@ -191,6 +191,28 @@ function confirmReject(orderId, label) {
       } catch (e) {}
     });
   };
+
+  // Contact inquiry unread badge polling (separate from chat notifications)
+  async function updateContactBadge() {
+    try {
+      const r = await fetch('/api/admin/contact/unread-count', { headers: { 'Accept': 'application/json' } });
+      const d = await r.json();
+      if (!d) return;
+      const badge = document.getElementById('admin-contact-badge');
+      const count = d.count || 0;
+      if (badge) {
+        if (count > 0) {
+          badge.textContent = count;
+          badge.classList.remove('hidden');
+        } else {
+          badge.classList.add('hidden');
+        }
+      }
+    } catch (e) {}
+  }
+  updateContactBadge();
+  setInterval(updateContactBadge, 30000);
+  window.updateContactBadge = updateContactBadge;
 })();
 </script>
 {% endblock %}
