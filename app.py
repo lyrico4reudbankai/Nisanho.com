@@ -105,10 +105,12 @@ def ensure_email_system() -> None:
                     _init_email_table_sqlite()
                 _email_system_initialized = True
                 app.logger.info(
-                    "Email system initialized (%s backend)",
+                    "Email system initialized (%s backend) provider=%s resend_configured=%s",
                     "postgresql" if is_using_postgresql() else
                     "mariadb" if is_using_mariadb() or is_using_mariadb_pymysql() else
                     "sqlite",
+                    EMAIL_PROVIDER,
+                    bool(RESEND_API_KEY) and bool(RESEND_FROM_EMAIL),
                 )
             except Exception:
                 app.logger.exception("Failed to initialize email_notifications table")
@@ -1656,8 +1658,25 @@ _email_worker_stop = threading.Event()
 _email_worker_wake = threading.Event()
 
 
-def _send_one_email_smtp(conn, row) -> bool:
-    """Send a single queued email via Flask-Mail/SMTP. Returns True on success."""
+def _email_idempotency_key(rec) -> str:
+    """Stable Resend idempotency key for a queue row.
+
+    Contact replies key by the reply id so a retry of the same reply reuses
+    the key and Resend returns the original result instead of sending twice.
+    Other emails key by the queue row id so retries of the same row are deduped.
+    """
+    related_type = rec.get("related_type") if isinstance(rec, dict) else None
+    related_id = rec.get("related_id") if isinstance(rec, dict) else None
+    if related_type == "contact_reply" and related_id is not None:
+        return f"contact-reply/{int(related_id)}"
+    email_id = rec.get("id") if isinstance(rec, dict) else None
+    if email_id is not None:
+        return f"email/{int(email_id)}"
+    return "email/unknown"
+
+
+def _send_one_email_smtp_detailed(conn, row) -> tuple[bool, str]:
+    """Send a single queued email via Flask-Mail/SMTP. Returns (ok, error)."""
     try:
         with app.app_context():
             default_sender = app.config.get('MAIL_DEFAULT_SENDER') or app.config.get('MAIL_USERNAME')
@@ -1665,25 +1684,33 @@ def _send_one_email_smtp(conn, row) -> bool:
                           body=row["body"], html=row.get("html_body"),
                           sender=default_sender)
             mail.send(msg)
-        return True
+        return True, ""
     except Exception as exc:
         app.logger.warning(f"SMTP send failed to {row['recipient']}: {exc}")
-        return False
+        return False, f"SMTP send failed: {exc}"
 
 
-def _send_one_email_resend(conn, row) -> bool:
-    """Send a single queued email via the Resend HTTPS API. Returns True on success.
+def _send_one_email_smtp(conn, row) -> bool:
+    return _send_one_email_smtp_detailed(conn, row)[0]
 
-    Never logs the API key. Only marks success when Resend confirms acceptance
-    with a 2xx HTTP response. Network errors, timeouts, and 4xx/5xx responses
-    are all treated as failures so the retry logic can kick in.
+
+def _send_one_email_resend_detailed(conn, row) -> tuple[bool, str]:
+    """Send a single queued email via the Resend HTTPS API.
+
+    Returns (ok, error). Never logs the API key. Only marks success when
+    Resend confirms acceptance with a 2xx HTTP response. Network errors,
+    timeouts, and 4xx/5xx responses are treated as failures so the retry
+    logic can kick in.
+
+    An Idempotency-Key is sent with every request so retries (and crashes
+    between send and DB update) cannot cause duplicate delivery in Resend.
     """
     if not RESEND_API_KEY:
         app.logger.warning("RESEND_API_KEY is not set; cannot send email via Resend")
-        return False
+        return False, "RESEND_API_KEY is not set"
     if not RESEND_FROM_EMAIL:
         app.logger.warning("RESEND_FROM_EMAIL is not set; cannot send email via Resend")
-        return False
+        return False, "RESEND_FROM_EMAIL is not set"
 
     payload = {
         "from": RESEND_FROM_EMAIL,
@@ -1700,6 +1727,7 @@ def _send_one_email_resend(conn, row) -> bool:
         headers={
             "Authorization": f"Bearer {RESEND_API_KEY}",
             "Content-Type": "application/json",
+            "Idempotency-Key": _email_idempotency_key(row),
         },
         method="POST",
     )
@@ -1717,32 +1745,37 @@ def _send_one_email_resend(conn, row) -> bool:
                         app.logger.info(f"Resend accepted email to {row['recipient']}")
                 except (json.JSONDecodeError, ValueError):
                     app.logger.info(f"Resend accepted email to {row['recipient']}")
-                return True
+                return True, ""
             else:
                 error_body = resp.read().decode("utf-8", errors="replace")
                 app.logger.warning(f"Resend API returned HTTP {resp.status} for {row['recipient']}: {error_body[:500]}")
-                return False
+                return False, f"Resend API HTTP {resp.status}: {error_body[:500]}"
     except urllib.error.HTTPError as exc:
         error_body = exc.read().decode("utf-8", errors="replace")
         app.logger.warning(f"Resend API HTTP error {exc.code} for {row['recipient']}: {error_body[:500]}")
-        return False
+        return False, f"Resend API HTTP {exc.code}: {error_body[:500]}"
     except urllib.error.URLError as exc:
         app.logger.warning(f"Resend API network error for {row['recipient']}: {exc.reason}")
-        return False
+        return False, f"Resend API network error: {exc.reason}"
     except Exception as exc:
         app.logger.warning(f"Resend API error for {row['recipient']}: {exc}")
-        return False
+        return False, f"Resend API error: {exc}"
 
 
-def _send_one_email(conn, row) -> bool:
-    """Send a single queued email via the configured provider. Returns True on success.
+def _send_one_email_resend(conn, row) -> bool:
+    """Compatibility wrapper returning only the success flag."""
+    return _send_one_email_resend_detailed(conn, row)[0]
+
+
+def _send_one_email(conn, row) -> tuple[bool, str]:
+    """Send a single queued email via the configured provider. Returns (ok, error).
 
     EMAIL_PROVIDER="resend" routes through the Resend HTTPS API.
     EMAIL_PROVIDER="smtp" (default) routes through Flask-Mail/SMTP.
     """
     if EMAIL_PROVIDER == "resend":
-        return _send_one_email_resend(conn, row)
-    return _send_one_email_smtp(conn, row)
+        return _send_one_email_resend_detailed(conn, row)
+    return _send_one_email_smtp_detailed(conn, row)
 
 
 def _process_email_queue() -> None:
@@ -1780,20 +1813,20 @@ def _process_email_queue() -> None:
                 # and produce {col_name: col_name} -> int('retry_count') error.
                 rec = row if isinstance(row, dict) else dict(zip(cols, row))
                 email_id = rec["id"]
-                success = _send_one_email(conn, rec)
+                success, error = _send_one_email(conn, rec)
                 now_sql2 = "NOW()" if is_using_postgresql() else "CURRENT_TIMESTAMP"
                 if success:
                     if is_using_postgresql():
                         cur.execute(
-                            "UPDATE email_notifications SET status = 'sent', sent_at = NOW() WHERE id = %s",
+                            "UPDATE email_notifications SET status = 'sent', sent_at = NOW(), error_message = NULL WHERE id = %s",
                             (email_id,),
                         )
                     else:
                         cur.execute(_translate_query(
-                            "UPDATE email_notifications SET status = 'sent', sent_at = CURRENT_TIMESTAMP WHERE id = ?"
+                            "UPDATE email_notifications SET status = 'sent', sent_at = CURRENT_TIMESTAMP, error_message = NULL WHERE id = ?"
                         ), (email_id,))
                     # If this queued email is linked to a contact reply, mark the
-                    # reply as delivered once SMTP confirms (never before).
+                    # reply as delivered once the provider confirms (never before).
                     if rec.get("related_type") == "contact_reply" and rec.get("related_id"):
                         if is_using_postgresql():
                             cur.execute(
@@ -1807,29 +1840,33 @@ def _process_email_queue() -> None:
                 else:
                     retry_count = int(rec.get("retry_count") or 0) + 1
                     max_retries = int(rec.get("max_retries") or 3)
+                    # Never invent a delivery result: store the provider's actual
+                    # error so the admin sees what went wrong and can retry.
+                    error_text = (error or "Send attempt failed")
                     if retry_count >= max_retries:
+                        final_error = f"Max retries ({max_retries}) exceeded: {error_text[:500]}"
                         if is_using_postgresql():
                             cur.execute(
                                 "UPDATE email_notifications SET status = 'failed', error_message = %s, retry_count = %s WHERE id = %s",
-                                (f"Max retries ({max_retries}) exceeded", retry_count, email_id),
+                                (final_error, retry_count, email_id),
                             )
                         else:
                             cur.execute(_translate_query(
                                 "UPDATE email_notifications SET status = 'failed', error_message = ?, retry_count = ? WHERE id = ?"
-                            ), (f"Max retries ({max_retries}) exceeded", retry_count, email_id))
-                        app.logger.warning(f"Email {email_id} failed after {max_retries} retries")
+                            ), (final_error, retry_count, email_id))
+                        app.logger.warning(f"Email {email_id} failed after {max_retries} retries: {error_text[:500]}")
                         # Persist the failure on the contact reply so the admin
                         # sees "Email failed" with the error and can retry.
                         if rec.get("related_type") == "contact_reply" and rec.get("related_id"):
                             if is_using_postgresql():
                                 cur.execute(
                                     "UPDATE contact_message_replies SET email_error = %s WHERE id = %s",
-                                    (f"Max retries ({max_retries}) exceeded", rec["related_id"]),
+                                    (final_error, rec["related_id"]),
                                 )
                             else:
                                 cur.execute(_translate_query(
                                     "UPDATE contact_message_replies SET email_error = ? WHERE id = ?"
-                                ), (f"Max retries ({max_retries}) exceeded", rec["related_id"]))
+                                ), (final_error, rec["related_id"]))
                     else:
                         backoff = min(60, 2 ** retry_count)
                         # MariaDB / SQLite: the retry expression is SQL, not a
@@ -1842,7 +1879,7 @@ def _process_email_queue() -> None:
                             retry_sql = f"datetime({now_sql}, '+{backoff} seconds')"
                         cur.execute(_translate_query(
                             "UPDATE email_notifications SET status = 'pending', retry_count = ?, error_message = ?, next_retry_at = " + retry_sql + " WHERE id = ?"
-                        ), (retry_count, "Send attempt failed", email_id))
+                        ), (retry_count, error_text[:1000], email_id))
                         # Record the failure on the contact reply immediately so
                         # the admin sees "Email failed" and can retry; it is
                         # cleared to NULL when a later attempt succeeds.
@@ -1850,12 +1887,12 @@ def _process_email_queue() -> None:
                             if is_using_postgresql():
                                 cur.execute(
                                     "UPDATE contact_message_replies SET email_error = %s WHERE id = %s",
-                                    ("Send attempt failed", rec["related_id"]),
+                                    (error_text[:500], rec["related_id"]),
                                 )
                             else:
                                 cur.execute(_translate_query(
                                     "UPDATE contact_message_replies SET email_error = ? WHERE id = ?"
-                                ), ("SMTP send attempt failed", rec["related_id"]))
+                                ), (error_text[:500], rec["related_id"]))
             conn.commit()
         except Exception:
             conn.rollback()
@@ -1968,6 +2005,101 @@ def _save_contact_reply(message_id, admin_id, reply_content):
     except Exception:
         conn.rollback()
         raise
+    finally:
+        _release_db_connection(conn)
+
+
+def _requeue_contact_reply_email(reply_id: int) -> tuple[str, int | None]:
+    """Reset the existing queue row for a contact reply so it can be retried.
+
+    Returns (action, email_id) where action is one of:
+      requeued | pending | failed | sent | busy | missing | error
+
+    Reusing the existing row prevents duplicate queued emails when an admin
+    retries a reply whose original delivery attempt is still recoverable. If
+    the row is already 'sent', retry is rejected without sending again.
+    """
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        if is_using_postgresql():
+            cur.execute(
+                """
+                SELECT id, status FROM email_notifications
+                WHERE related_type = 'contact_reply' AND related_id = %s
+                  AND status IN ('pending', 'failed')
+                ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, id ASC
+                LIMIT 1
+                """,
+                (reply_id,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                cur.execute(
+                    "SELECT id, status FROM email_notifications WHERE related_type = 'contact_reply' AND related_id = %s ORDER BY id DESC LIMIT 1",
+                    (reply_id,),
+                )
+                row = cur.fetchone()
+                if row is None:
+                    return ("missing", None)
+                email_id, status = row
+                if status == "sent":
+                    return ("sent", email_id)
+                return ("busy", email_id)
+            email_id, status = row
+            if status == "pending":
+                cur.execute(
+                    "UPDATE email_notifications SET status = 'pending', retry_count = 0, error_message = NULL, next_retry_at = NOW() WHERE id = %s AND status = 'pending'",
+                    (email_id,),
+                )
+            else:
+                cur.execute(
+                    "UPDATE email_notifications SET status = 'pending', retry_count = 0, error_message = NULL, next_retry_at = NOW() WHERE id = %s AND status = 'failed'",
+                    (email_id,),
+                )
+            conn.commit()
+            return ("requeued", email_id)
+        # MariaDB / SQLite
+        cur.execute(_translate_query(
+            """
+            SELECT id, status FROM email_notifications
+            WHERE related_type = 'contact_reply' AND related_id = ?
+              AND status IN ('pending', 'failed')
+            ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, id ASC
+            LIMIT 1
+            """,
+            (reply_id,),
+        ))
+        row = cur.fetchone()
+        if row is None:
+            cur.execute(_translate_query(
+                "SELECT id, status FROM email_notifications WHERE related_type = 'contact_reply' AND related_id = ? ORDER BY id DESC LIMIT 1",
+                (reply_id,),
+            ))
+            row = cur.fetchone()
+            if row is None:
+                return ("missing", None)
+            email_id, status = row
+            if status == "sent":
+                return ("sent", email_id)
+            return ("busy", email_id)
+        email_id, status = row
+        if status == "pending":
+            cur.execute(_translate_query(
+                "UPDATE email_notifications SET status = 'pending', retry_count = 0, error_message = NULL, next_retry_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'pending'",
+                (email_id,),
+            ))
+        else:
+            cur.execute(_translate_query(
+                "UPDATE email_notifications SET status = 'pending', retry_count = 0, error_message = NULL, next_retry_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'failed'",
+                (email_id,),
+            ))
+        conn.commit()
+        return ("requeued", email_id)
+    except Exception:
+        conn.rollback()
+        app.logger.exception("Failed to requeue contact reply email")
+        return ("error", None)
     finally:
         _release_db_connection(conn)
 
@@ -3821,6 +3953,24 @@ def admin_message_reply_retry(message_id, reply_id):
         flash("This email has already been sent successfully.", "info")
         return redirect(url_for("admin_message_detail", message_id=message_id))
 
+    # Reuse the existing queue row for this reply instead of inserting a new
+    # one, so retries never create duplicate queued emails. If the original
+    # row is still pending/failed, reset its backoff so the worker retries it.
+    action, email_id = _requeue_contact_reply_email(reply_id)
+    if action == "sent":
+        flash("This email has already been sent successfully.", "info")
+        return redirect(url_for("admin_message_detail", message_id=message_id))
+    if action == "busy":
+        flash("A delivery attempt for this reply is already in progress.", "info")
+        return redirect(url_for("admin_message_detail", message_id=message_id))
+    if action == "error":
+        flash("Could not prepare the retry. Please try again.", "error")
+        return redirect(url_for("admin_message_detail", message_id=message_id))
+    if action == "requeued":
+        flash("Retry queued for delivery (background worker will send).", "info")
+        return redirect(url_for("admin_message_detail", message_id=message_id))
+
+    # No existing queue row for this reply: build content and create a new one.
     admin_id = session.get("admin_id")
     admin_email = session.get("admin_email")
     reply_content = reply["reply_content"]
@@ -4818,6 +4968,9 @@ def api_admin_email_worker_health():
         'email_system_initialized': _email_system_initialized,
         'worker_running': worker_alive,
         'worker_started': _email_worker_started,
+        'email_provider': EMAIL_PROVIDER,
+        'resend_configured': bool(RESEND_API_KEY) and bool(RESEND_FROM_EMAIL),
+        'resend_from_configured': bool(RESEND_FROM_EMAIL),
         'queue_counts': status_counts,
         'pending_count': status_counts.get('pending', 0),
         'failed_count': status_counts.get('failed', 0),

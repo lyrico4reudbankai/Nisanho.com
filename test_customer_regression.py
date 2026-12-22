@@ -3637,6 +3637,264 @@ def test_bk_resend_no_false_sent():
         conn.close()
 
 
+def test_bt_resend_sends_idempotency_key():
+    """Resend sends a stable Idempotency-Key so retries cannot duplicate."""
+    print("\n=== Scenario BT: Resend idempotency key ===")
+    import app as app_module
+    from unittest.mock import patch
+    from app import (
+        send_email, _process_email_queue,
+        get_db_connection as _gdc, _translate_query as _tq,
+    )
+
+    app_module._email_worker_stop.set()
+    if app_module._email_worker_thread is not None:
+        app_module._email_worker_thread.join(timeout=5.0)
+    app_module._email_worker_stop.clear()
+    app_module._email_worker_thread = None
+
+    _configure_resend(app_module)
+    clear_pending_emails()
+    email = te.unique_email("custBT")
+    ok, err = send_email(email, "Resend idempotency test", "Body",
+                         related_type="contact_reply", related_id=7777)
+    check("send_email queues successfully", ok is True, f"ok={ok}, err={err}")
+
+    conn = _gdc()
+    try:
+        cur = conn.cursor()
+        cur.execute(_tq(
+            "SELECT id FROM email_notifications WHERE recipient = ? ORDER BY created_at DESC LIMIT 1"
+        ), (email,))
+        row = cur.fetchone()
+        email_id = rget(row, 0, 'id') if row else None
+    finally:
+        conn.close()
+    check("Email queued", email_id is not None)
+
+    captured = []
+    def mock_open(req, timeout=None):
+        captured.append(req.headers.get("Idempotency-Key"))
+        return _MockUrlopenResponse(200, b'{"id":"resend_msg_bt"}')
+
+    with patch('urllib.request.urlopen', mock_open):
+        _process_email_queue()
+
+    check("Idempotency-Key sent on first delivery",
+          captured and captured[0] == "contact-reply/7777",
+          f"key={captured[0] if captured else None}")
+
+    # Simulate a retry of the same row (send succeeded but the DB mark was lost).
+    conn = _gdc()
+    try:
+        cur = conn.cursor()
+        cur.execute(_tq(
+            "UPDATE email_notifications SET status='pending', retry_count=0, error_message=NULL, next_retry_at=CURRENT_TIMESTAMP WHERE id=?"
+        ), (email_id,))
+        conn.commit()
+    finally:
+        conn.close()
+
+    captured2 = []
+    def mock_open2(req, timeout=None):
+        captured2.append(req.headers.get("Idempotency-Key"))
+        return _MockUrlopenResponse(200, b'{"id":"resend_msg_bt"}')
+
+    with patch('urllib.request.urlopen', mock_open2):
+        _process_email_queue()
+
+    check("Idempotency-Key is stable across retry",
+          captured2 and captured2[0] == "contact-reply/7777",
+          f"key={captured2[0] if captured2 else None}")
+    conn = _gdc()
+    try:
+        cur = conn.cursor()
+        cur.execute(_tq("SELECT status FROM email_notifications WHERE id=?"), (email_id,))
+        row = cur.fetchone()
+        check("Row is marked sent after retry",
+              row is not None and rget(row, 0, 'status') == 'sent', f"row={row}")
+    finally:
+        conn.close()
+
+
+def test_bu_contact_reply_retry_reuses_queue_row():
+    """Admin retry reuses the existing queue row instead of inserting a duplicate."""
+    print("\n=== Scenario BU: Contact reply retry reuses queue row ===")
+    import app as app_module
+    from app import _requeue_contact_reply_email
+    from app import get_db_connection as _gdc, _translate_query as _tq
+
+    reply_id = 5551
+    conn = _gdc()
+    try:
+        cur = conn.cursor()
+        cur.execute(_tq(
+            "DELETE FROM email_notifications WHERE related_type='contact_reply' AND related_id=?"
+        ), (reply_id,))
+        cur.execute(_tq("""
+            INSERT INTO email_notifications
+            (recipient, subject, body, status, retry_count, max_retries, error_message,
+             related_type, related_id, created_at, next_retry_at)
+            VALUES (?, ?, ?, 'failed', 3, 3, 'Max retries (3) exceeded: boom',
+                    'contact_reply', ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+        """), ("custBU@example.com", "Retry test", "Body", reply_id))
+        conn.commit()
+    finally:
+        conn.close()
+
+    try:
+        action, email_id = _requeue_contact_reply_email(reply_id)
+        check("Retry requeued existing row", action == "requeued", f"action={action}")
+        check("Retry count reset to 0", email_id is not None)
+        cur = conn.cursor() if False else None
+        conn = _gdc()
+        try:
+            cur = conn.cursor()
+            cur.execute(_tq(
+                "SELECT status, retry_count, error_message FROM email_notifications WHERE id=?"
+            ), (email_id,))
+            row = cur.fetchone()
+            check("Row reset to pending with retry_count 0",
+                  row is not None and rget(row, 0, 'status') == 'pending'
+                  and rget(row, 1, 'retry_count') == 0
+                  and rget(row, 2, 'error_message') is None,
+                  f"row={row}")
+        finally:
+            conn.close()
+    finally:
+        conn = _gdc()
+        try:
+            cur = conn.cursor()
+            cur.execute(_tq(
+                "DELETE FROM email_notifications WHERE related_type='contact_reply' AND related_id=?"
+            ), (reply_id,))
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def test_bv_resend_error_stored_accurately():
+    """The provider's actual error message is stored, not a generic placeholder."""
+    print("\n=== Scenario BV: Resend error stored accurately ===")
+    import app as app_module
+    from unittest.mock import patch
+    from app import (
+        send_email, _process_email_queue,
+        get_db_connection as _gdc, _translate_query as _tq,
+    )
+
+    app_module._email_worker_stop.set()
+    if app_module._email_worker_thread is not None:
+        app_module._email_worker_thread.join(timeout=5.0)
+    app_module._email_worker_stop.clear()
+    app_module._email_worker_thread = None
+
+    _configure_resend(app_module)
+    clear_pending_emails()
+    email = te.unique_email("custBV")
+    ok, err = send_email(email, "Resend error test", "Body")
+    check("send_email queues successfully", ok is True, f"ok={ok}, err={err}")
+
+    conn = _gdc()
+    try:
+        cur = conn.cursor()
+        cur.execute(_tq(
+            "SELECT id FROM email_notifications WHERE recipient = ? ORDER BY created_at DESC LIMIT 1"
+        ), (email,))
+        row = cur.fetchone()
+        email_id = rget(row, 0, 'id') if row else None
+    finally:
+        conn.close()
+    check("Email queued", email_id is not None)
+
+    with patch('urllib.request.urlopen',
+               _make_mock_urlopen(422, b'{"message":"Validation error"}')):
+        _process_email_queue()
+
+    conn = _gdc()
+    try:
+        cur = conn.cursor()
+        cur.execute(_tq(
+            "SELECT status, retry_count, error_message FROM email_notifications WHERE id=?"
+        ), (email_id,))
+        row = cur.fetchone()
+        check("Status is pending for retry after 422",
+              row is not None and rget(row, 0, 'status') == 'pending', f"row={row}")
+        check("retry_count incremented",
+              row is not None and rget(row, 1, 'retry_count') == 1, f"row={row}")
+        check("Actual error stored (contains 'Validation error')",
+              row is not None and "Validation error" in (rget(row, 2, 'error_message') or ""),
+              f"error_message={rget(row, 2, 'error_message')}")
+    finally:
+        conn.close()
+
+
+def test_bw_max_retries_marks_failed_and_error():
+    """After max retries the row is failed with the actual error."""
+    print("\n=== Scenario BW: Max retries marks failed with actual error ===")
+    import app as app_module
+    from unittest.mock import patch
+    from app import (
+        _process_email_queue,
+        get_db_connection as _gdc, _translate_query as _tq,
+    )
+
+    app_module._email_worker_stop.set()
+    if app_module._email_worker_thread is not None:
+        app_module._email_worker_thread.join(timeout=5.0)
+    app_module._email_worker_stop.clear()
+    app_module._email_worker_thread = None
+
+    email_id = 9981
+    conn = _gdc()
+    try:
+        cur = conn.cursor()
+        cur.execute(_tq(
+            "DELETE FROM email_notifications WHERE id=?"
+        ), (email_id,))
+        cur.execute(_tq("""
+            INSERT INTO email_notifications
+            (id, recipient, subject, body, status, retry_count, max_retries,
+             error_message, created_at, next_retry_at)
+            VALUES (?, ?, ?, ?, 'pending', 1, 1, NULL, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+        """), (email_id, "custBW@example.com", "Max retry test", "Body"))
+        conn.commit()
+    finally:
+        conn.close()
+
+    try:
+        with patch('urllib.request.urlopen',
+                   _make_mock_urlopen(500, b'{"message":"Internal error"}')):
+            _process_email_queue()
+
+        conn = _gdc()
+        try:
+            cur = conn.cursor()
+            cur.execute(_tq(
+                "SELECT status, retry_count, error_message FROM email_notifications WHERE id=?"
+            ), (email_id,))
+            row = cur.fetchone()
+            check("Status is failed after max retries",
+                  row is not None and rget(row, 0, 'status') == 'failed', f"row={row}")
+            check("retry_count incremented",
+                  row is not None and rget(row, 1, 'retry_count') == 2, f"row={row}")
+            check("Actual error stored (contains 'Internal error')",
+                  row is not None and "Internal error" in (rget(row, 2, 'error_message') or ""),
+                  f"error_message={rget(row, 2, 'error_message')}")
+        finally:
+            conn.close()
+    finally:
+        conn = _gdc()
+        try:
+            cur = conn.cursor()
+            cur.execute(_tq("DELETE FROM email_notifications WHERE id=?"), (email_id,))
+            conn.commit()
+        finally:
+            conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Scenario BL — Worker starts on ensure_email_system
 # ---------------------------------------------------------------------------
 # Email worker lifecycle tests
 # ---------------------------------------------------------------------------

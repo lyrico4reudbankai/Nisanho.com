@@ -62,6 +62,9 @@ Copy `.env.example` to `.env` locally for development, but on your production ho
 | `PREFERRED_URL_SCHEME` | `https` | `https` | |
 | `SESSION_COOKIE_SECURE` | `true` | `true` | HTTPS only |
 | `SOCKETIO_CORS_ORIGINS` | `https://yourdomain.com` | `https://yourdomain.com` | Socket.IO CORS |
+| `EMAIL_PROVIDER` | `resend` | `resend` | Email provider: `resend` or `smtp` |
+| `RESEND_API_KEY` | — | — | Resend API key. Render blocks outbound SMTP, so `resend` is required in production. Secret. |
+| `RESEND_FROM_EMAIL` | — | — | Verified sender address on the nisanho.com domain. Secret. |
 
 ## Start command
 
@@ -86,6 +89,28 @@ For Render with PostgreSQL/Neon:
 3. Run `database/postgresql_migration.sql` against Neon before first deploy (via Neon SQL editor or `psql`).
 4. Use the start command above; Render will provide `$PORT`.
 5. Set `FLASK_HOST=0.0.0.0`, `PREFERRED_URL_SCHEME=https`, `SESSION_COOKIE_SECURE=true`.
+
+## Resend email delivery (production)
+
+Render blocks outbound SMTP (e.g. `smtp.gmail.com` returns `[Errno 101] Network is unreachable`),
+so email delivery must use Resend:
+
+1. Verify your sending domain in Resend (e.g. `nisanho.com`) and note a verified sender address such as `no-reply@nisanho.com`.
+2. Create a Resend API key.
+3. In the Render dashboard, set (these are secrets — never commit them):
+   - `EMAIL_PROVIDER=resend`
+   - `RESEND_API_KEY=<your Resend API key>`
+   - `RESEND_FROM_EMAIL=<your verified sender address>`
+4. The app queues every email to `email_notifications` and sends via a background worker,
+   so SMTP/Resend failures never block admin replies or web requests.
+5. Delivery status is accurate: emails move from `pending` → `sent` only after Resend
+   accepts them, and `failed` after max retries. The provider error is stored so admins
+   can see why a retry is needed. `contact_message_replies.email_sent` reflects the actual
+   sending result.
+6. Retries use Resend idempotency keys, so retried sends cannot produce duplicate emails.
+   Admin retries reuse the existing queue row for the reply instead of inserting a new one.
+7. Use `/api/admin/email/worker-health` (admin-authenticated) to verify the worker is running
+   and check `pending_count`/`failed_count`. It never exposes the API key.
 
 ## GitHub safety
 

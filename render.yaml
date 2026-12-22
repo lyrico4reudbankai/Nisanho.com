@@ -8,6 +8,8 @@ services:
     envVars:
       - key: DB_TYPE
         value: postgresql
+      - key: EMAIL_PROVIDER
+        value: "resend"
       - key: FLASK_SECRET_KEY
         generateValue: true
       - key: FLASK_DEBUG
@@ -45,5 +47,8 @@ services:
       # - MAIL_USERNAME (your Gmail address)
       # - MAIL_PASSWORD (Gmail App Password - 16 chars, no spaces)
       # - MAIL_DEFAULT_SENDER (your Gmail address)
+      # Resend delivery (recommended; Render blocks outbound SMTP):
+      # - RESEND_API_KEY   (Resend API key - secret; never commit)
+      # - RESEND_FROM_EMAIL (verified sender address on the nisanho.com domain)
     healthCheckPath: /
     autoDeploy: true

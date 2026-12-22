@@ -820,36 +820,61 @@ def test_contact_message_view_and_reply():
     assert r.status_code == 200, f"View Message detail: {r.status_code}"
     assert b'Please quote Davao to Cebu.' in r.data
 
-    with patch('app.mail.send') as mock_send:
-        mock_send.return_value = None
+    # Delivery is async via the background email worker (Resend in production).
+    # Configure Resend and mock urllib BEFORE posting the reply so the worker
+    # can confirm delivery without hitting the real network, then poll for the
+    # confirmed delivery status.
+    import app as app_module
+    app_module.EMAIL_PROVIDER = "resend"
+    app_module.RESEND_API_KEY = "re_e2e_test_key"
+    app_module.RESEND_FROM_EMAIL = "noreply@nisanho.com"
+
+    class _Resp:
+        def __init__(self, status, body):
+            self.status = status
+            self._body = body
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def read(self):
+            return self._body
+        def decode(self, *a, **k):
+            return self._body.decode()
+
+    import time as _time
+    delivered = False
+    with patch('urllib.request.urlopen', lambda req, timeout=None: _Resp(200, b'{"id":"resend_e2e"}')):
         with admin.session_transaction() as sess:
             tok = sess.get('csrf_token')
         r = admin.post(f'/admin/messages/{mid}/reply', data={
             'reply_content': 'Thanks, here is your quote follow-up.',
             'csrf_token': tok,
         }, follow_redirects=True)
-    assert r.status_code == 200
-    assert b'Thanks, here is your quote follow-up.' in r.data
+        assert r.status_code == 200
+        assert b'Thanks, here is your quote follow-up.' in r.data
 
-    # Email is delivered in a background thread; poll briefly for status.
-    import time as _time
-    row = None
-    for _ in range(50):
-        conn = get_db_connection()
-        try:
-            cur = _dict_cursor(conn)
-            cur.execute(
-                _translate_query("SELECT email_sent, email_error FROM dbo.contact_message_replies WHERE contact_message_id = ? ORDER BY id DESC"),
-                (mid,)
-            )
-            row = cur.fetchone()
-        finally:
-            conn.close()
-        if row and row['email_sent'] in (1, True):
-            break
-        _time.sleep(0.1)
+        for _ in range(100):
+            conn = get_db_connection()
+            try:
+                cur = _dict_cursor(conn)
+                cur.execute(
+                    _translate_query("SELECT email_sent, email_error FROM dbo.contact_message_replies WHERE contact_message_id = ? ORDER BY id DESC"),
+                    (mid,)
+                )
+                row = cur.fetchone()
+            finally:
+                conn.close()
+            if row and row['email_sent'] in (1, True):
+                delivered = True
+                break
+            _time.sleep(0.1)
+    app_module.EMAIL_PROVIDER = "smtp"
+    app_module.RESEND_API_KEY = None
+    app_module.RESEND_FROM_EMAIL = None
+
     assert row, "reply row not saved"
-    assert row['email_sent'] in (1, True), row
+    assert delivered, "reply email was not delivered (email_sent never became true)"
     print("✓ Contact View Message + Reply works and reply persisted")
 
 
@@ -867,35 +892,61 @@ def test_contact_reply_email_failure_saves():
 
     admin = setup_test_client()
     login_admin(admin)
-    with patch('app.mail.send') as mock_send:
-        mock_send.side_effect = Exception("SMTP connection refused")
+
+    # Configure Resend BEFORE posting the reply so the async worker uses the
+    # mocked provider; make it return 500 to record a retryable failure.
+    import app as app_module
+    app_module.EMAIL_PROVIDER = "resend"
+    app_module.RESEND_API_KEY = "re_e2e_test_key"
+    app_module.RESEND_FROM_EMAIL = "noreply@nisanho.com"
+
+    class _Resp:
+        def __init__(self, status, body):
+            self.status = status
+            self._body = body
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def read(self):
+            return self._body
+        def decode(self, *a, **k):
+            return self._body.decode()
+
+    import time as _time
+    row = None
+    failed = False
+    with patch('urllib.request.urlopen', lambda req, timeout=None: _Resp(500, b'{"message":"Internal error"}')):
         with admin.session_transaction() as sess:
             tok = sess.get('csrf_token')
         r = admin.post(f'/admin/messages/{mid}/reply', data={
             'reply_content': 'Yes we ship. (email will fail in this test)',
             'csrf_token': tok,
         }, follow_redirects=True)
-    assert r.status_code == 200, f"reply POST: {r.status_code}"
+        assert r.status_code == 200, f"reply POST: {r.status_code}"
 
-    # Reply is saved immediately; email failure is recorded asynchronously.
-    import time as _time
-    row = None
-    for _ in range(50):
-        conn = get_db_connection()
-        try:
-            cur = _dict_cursor(conn)
-            cur.execute(
-                _translate_query("SELECT email_sent, email_error FROM dbo.contact_message_replies WHERE contact_message_id = ? ORDER BY id DESC"),
-                (mid,)
-            )
-            row = cur.fetchone()
-        finally:
-            conn.close()
-        if row and row['email_error']:
-            break
-        _time.sleep(0.1)
+        for _ in range(100):
+            conn = get_db_connection()
+            try:
+                cur = _dict_cursor(conn)
+                cur.execute(
+                    _translate_query("SELECT email_sent, email_error FROM dbo.contact_message_replies WHERE contact_message_id = ? ORDER BY id DESC"),
+                    (mid,)
+                )
+                row = cur.fetchone()
+            finally:
+                conn.close()
+            if row and row['email_error']:
+                failed = True
+                break
+            _time.sleep(0.1)
+    app_module.EMAIL_PROVIDER = "smtp"
+    app_module.RESEND_API_KEY = None
+    app_module.RESEND_FROM_EMAIL = None
+
     assert row, "reply must be saved even when email fails"
     assert row['email_sent'] in (0, False), row
+    assert failed, "email_error was never recorded for retry"
     assert row['email_error'], "email_error must be recorded for retry"
     print("✓ Contact reply persisted with email_error recorded (retryable)")
 
