@@ -1148,6 +1148,15 @@ def init_admin_notifications_table():
                 _release_db_connection(conn)
 
 
+# Initialize admin notifications schema under Gunicorn (app:app) where main()
+# is never executed. Safe to call multiple times; uses IF NOT EXISTS / IF NOT
+# EXISTS guards so it is repeatable and non-destructive.
+try:
+    init_admin_notifications_table()
+except Exception:
+    app.logger.exception("Admin notifications schema init skipped at import")
+
+
 def create_admin_notification(admin_id: int, customer_id: int, message_id: int, content: str, notif_type: str = "new_message"):
     """Create an admin notification record and return its id."""
     conn = None
@@ -2933,13 +2942,17 @@ def admin_dashboard():
         """
     )
     customers = fetch_one("SELECT COUNT(*) AS c FROM dbo.customers")["c"]
-    contact_unread_row = None
+    contact_unread = 0
     if table_exists('contact_messages'):
-        contact_unread_row = fetch_one(
-            "SELECT COUNT(1) AS cnt FROM contact_messages WHERE is_read = 0" if not is_using_postgresql()
-            else "SELECT COUNT(1) AS cnt FROM contact_messages WHERE is_read = FALSE"
-        )
-    contact_unread = int((contact_unread_row or {}).get('cnt') or 0) if contact_unread_row is not None else 0
+        try:
+            contact_unread_row = fetch_one(
+                "SELECT COUNT(1) AS cnt FROM contact_messages WHERE is_read = 0" if not is_using_postgresql()
+                else "SELECT COUNT(1) AS cnt FROM contact_messages WHERE is_read = FALSE"
+            )
+            contact_unread = int((contact_unread_row or {}).get('cnt') or 0) if contact_unread_row is not None else 0
+        except Exception:
+            app.logger.exception("Failed to read contact_messages.is_read; defaulting contact_unread to 0")
+            contact_unread = 0
     stats = {
         "total": row["total"] if row else 0,
         "pending": row["pending"] if row else 0,
@@ -3390,25 +3403,30 @@ def admin_customer_details(customer_id):
 @login_required
 def admin_messages():
     q = clean_text(request.args.get("q"), 200)
-    if q:
-        like = f"%{q}%"
-        messages = fetch_all(
-            """
-            SELECT TOP 250 id, full_name, email, subject, message, is_read, created_at
-            FROM dbo.contact_messages
-            WHERE full_name LIKE ? OR email LIKE ? OR subject LIKE ? OR message LIKE ?
-            ORDER BY created_at DESC, id DESC
-            """,
-            (like, like, like, like),
-        )
-    else:
-        messages = fetch_all(
-            """
-            SELECT TOP 250 id, full_name, email, subject, message, is_read, created_at
-            FROM dbo.contact_messages
-            ORDER BY created_at DESC, id DESC
-            """
-        )
+    messages = []
+    try:
+        if q:
+            like = f"%{q}%"
+            messages = fetch_all(
+                """
+                SELECT TOP 250 id, full_name, email, subject, message, is_read, created_at
+                FROM dbo.contact_messages
+                WHERE full_name LIKE ? OR email LIKE ? OR subject LIKE ? OR message LIKE ?
+                ORDER BY created_at DESC, id DESC
+                """,
+                (like, like, like, like),
+            )
+        else:
+            messages = fetch_all(
+                """
+                SELECT TOP 250 id, full_name, email, subject, message, is_read, created_at
+                FROM dbo.contact_messages
+                ORDER BY created_at DESC, id DESC
+                """
+            )
+    except Exception:
+        app.logger.exception("Failed to load contact messages; is_read column may be missing")
+        messages = []
     return render_template("admin/messages.html", messages=messages, q=q)
 
 
@@ -3434,12 +3452,16 @@ def admin_message_detail(message_id):
             _release_db_connection(conn)
 
     # Get the original message
-    msg = fetch_one(
-        _translate_query(
-            "SELECT id, full_name, email, subject, message, is_read, created_at FROM contact_messages WHERE id = ?"
-        ),
-        (message_id,),
-    )
+    msg = None
+    try:
+        msg = fetch_one(
+            _translate_query(
+                "SELECT id, full_name, email, subject, message, is_read, created_at FROM contact_messages WHERE id = ?"
+            ),
+            (message_id,),
+        )
+    except Exception:
+        app.logger.exception("Failed to load contact message detail; is_read column may be missing")
     if not msg:
         flash("Message not found.", "error")
         return redirect(url_for("admin_messages"))
@@ -4273,10 +4295,14 @@ def api_admin_chat_unread():
 @login_required
 def api_admin_contact_unread():
     if table_exists('contact_messages'):
-        if is_using_postgresql():
-            row = fetch_one("SELECT COUNT(1) AS cnt FROM contact_messages WHERE is_read = FALSE")
-        else:
-            row = fetch_one("SELECT COUNT(1) AS cnt FROM contact_messages WHERE is_read = 0")
+        try:
+            if is_using_postgresql():
+                row = fetch_one("SELECT COUNT(1) AS cnt FROM contact_messages WHERE is_read = FALSE")
+            else:
+                row = fetch_one("SELECT COUNT(1) AS cnt FROM contact_messages WHERE is_read = 0")
+        except Exception:
+            app.logger.exception("Failed to read contact_messages.is_read; defaulting unread count to 0")
+            row = {'cnt': 0}
     else:
         row = {'cnt': 0}
     return jsonify({'ok': True, 'count': int((row or {}).get('cnt') or 0)})

@@ -2731,6 +2731,24 @@ def test_bf_authenticated_customer_can_submit_order():
           f"missing order_id: {data}")
 
 
+def test_bg_authenticated_customer_sees_order_form_on_homepage():
+    print("\n=== Scenario BG: Authenticated customer sees order form on homepage ===")
+    client = te.setup_test_client()
+    email = te.unique_email("custBG")
+    te.register_customer(client, email)
+    te.login_customer(client, email)
+
+    resp = client.get('/', follow_redirects=False)
+    html = resp.get_data(as_text=True)
+    check("Homepage returns 200 for logged-in customer", resp.status_code == 200,
+          f"status={resp.status_code}")
+    check("Quote form present when logged in", 'id="quote-form"' in html,
+          "quote form missing for logged-in customer")
+    check("Login-required message hidden when logged in",
+          'Customer Login Required' not in html,
+          "login-required message shown to logged-in customer")
+
+
 def test_bi_authenticated_order_rejected_when_service_empty():
     print("\n=== Scenario BI: Authenticated order rejected when service empty ===")
     client = te.setup_test_client()
