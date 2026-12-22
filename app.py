@@ -1764,20 +1764,27 @@ def _update_contact_reply_email_status(reply_id, sent, error):
         _release_db_connection(conn)
 
 
-def _deliver_contact_reply_email_async(reply_id, to, subject, body, html_body):
-    """Send a contact-reply email in a background thread, then record status.
+def _deliver_contact_reply_email_sync(reply_id, to, subject, body, html_body):
+    """Send a contact-reply email synchronously via SMTP.
 
-    Email (SMTP) must never block saving/responding in the admin UI.
+    Returns True if SMTP accepted the message, False otherwise.
+    Updates contact_message_replies.email_sent / email_error / email_sent_at.
+    SMTP confirmation is required before returning True.
     """
-    def _work():
-        with app.app_context():
-            try:
-                sent, err = send_email(to, subject, body, html_body)
-            except Exception as exc:  # noqa: BLE001
-                sent, err = False, str(exc)
-            _update_contact_reply_email_status(reply_id, sent, err)
-
-    threading.Thread(target=_work, daemon=True).start()
+    try:
+        email_msg = Message(
+            subject=subject,
+            recipients=[to],
+            body=body,
+            html=html_body,
+        )
+        mail.send(email_msg)
+        _update_contact_reply_email_status(reply_id, True, None)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        app.logger.exception(f"Failed to send contact reply email to {to}")
+        _update_contact_reply_email_status(reply_id, False, str(exc))
+        return False
 
 
 def _save_contact_reply(message_id, admin_id, reply_content):
@@ -3549,7 +3556,7 @@ def admin_message_detail(message_id):
 @app.route("/admin/messages/<int:message_id>/reply", methods=["POST"])
 @login_required
 def admin_message_reply(message_id):
-    """Send a reply to a contact message."""
+    """Send a reply to a contact message via SMTP email."""
     # Verify the message exists
     msg = fetch_one(
         _translate_query(
@@ -3608,8 +3615,8 @@ def admin_message_reply(message_id):
         f"<p>Best regards,<br>Nisanho Logistics Team</p>"
     )
 
-    # Save reply first, then send email in background: SMTP must never
-    # block (or lose) the admin's reply.
+    # Save reply first (email pending), then send via SMTP synchronously.
+    # SMTP must confirm before we report success to the admin.
     try:
         reply_id = _save_contact_reply(message_id, admin_id, reply_content)
     except Exception:
@@ -3617,8 +3624,11 @@ def admin_message_reply(message_id):
         flash("Failed to save reply. Please try again.", "error")
         return redirect(url_for("admin_message_detail", message_id=message_id))
 
-    _deliver_contact_reply_email_async(reply_id, customer_email, subject, body, html_body)
-    flash("Reply saved! Email is sending in the background.", "success")
+    # Send email synchronously via SMTP; only report success if confirmed.
+    if _deliver_contact_reply_email_sync(reply_id, customer_email, subject, body, html_body):
+        flash("Reply sent successfully by email.", "success")
+    else:
+        flash("Reply saved but email delivery failed. You can retry from the message detail page.", "warning")
 
     return redirect(url_for("admin_message_detail", message_id=message_id))
 
@@ -3700,8 +3710,12 @@ def admin_message_reply_retry(message_id, reply_id):
         f"<p>Best regards,<br>Nisanho Logistics Team</p>"
     )
 
-    _deliver_contact_reply_email_async(reply_id, customer_email, subject, body, html_body)
-    flash("Email retry queued. Refresh in a moment to see the result.", "info")
+    # Send retry email synchronously via SMTP; only report success if confirmed.
+    if _deliver_contact_reply_email_sync(reply_id, customer_email, subject, body, html_body):
+        flash("Retry email sent successfully.", "success")
+    else:
+        flash("Retry email delivery failed. Check the error details below.", "warning")
+
     return redirect(url_for("admin_message_detail", message_id=message_id))
 
 
