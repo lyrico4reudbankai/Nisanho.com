@@ -775,7 +775,10 @@ def init_sqlite_db():
                 created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
         """)
-        cur.execute("ALTER TABLE contact_messages ADD COLUMN IF NOT EXISTS is_read INTEGER NOT NULL DEFAULT 0")
+        # SQLite does not support ADD COLUMN IF NOT EXISTS; check manually.
+        _cols = [r[1] for r in cur.execute("PRAGMA table_info(contact_messages)").fetchall()]
+        if "is_read" not in _cols:
+            cur.execute("ALTER TABLE contact_messages ADD COLUMN is_read INTEGER NOT NULL DEFAULT 0")
         # Conversations
         cur.execute("""
             CREATE TABLE IF NOT EXISTS conversations (
@@ -818,6 +821,25 @@ def init_sqlite_db():
         """)
         cur.execute("CREATE INDEX IF NOT EXISTS IX_contact_inquiry_notifications_admin_unread ON contact_inquiry_notifications(admin_id, is_read)")
         cur.execute("CREATE INDEX IF NOT EXISTS IX_contact_inquiry_notifications_created ON contact_inquiry_notifications(created_at)")
+        # Contact message replies: admin replies to public contact inquiries.
+        # Separate from customer chat (admin_notifications/chat_messages).
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS contact_message_replies (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                contact_message_id INTEGER NOT NULL,
+                admin_id INTEGER NOT NULL,
+                reply_content TEXT NOT NULL,
+                email_sent INTEGER NOT NULL DEFAULT 0,
+                email_error TEXT,
+                email_sent_at DATETIME,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (contact_message_id) REFERENCES contact_messages(id),
+                FOREIGN KEY (admin_id) REFERENCES admin_users(id)
+            )
+        """)
+        cur.execute("CREATE INDEX IF NOT EXISTS IX_contact_message_replies_contact ON contact_message_replies(contact_message_id)")
+        cur.execute("CREATE INDEX IF NOT EXISTS IX_contact_message_replies_admin ON contact_message_replies(admin_id)")
+        cur.execute("CREATE INDEX IF NOT EXISTS IX_contact_message_replies_created ON contact_message_replies(created_at)")
         # Admin notifications
         cur.execute("""
             CREATE TABLE IF NOT EXISTS admin_notifications (
@@ -926,6 +948,25 @@ def init_admin_notifications_table():
             """))
             cur.execute(_translate_query("CREATE INDEX IF NOT EXISTS IX_contact_inquiry_notifications_admin_unread ON contact_inquiry_notifications(admin_id, is_read)"))
             cur.execute(_translate_query("CREATE INDEX IF NOT EXISTS IX_contact_inquiry_notifications_created ON contact_inquiry_notifications(created_at)"))
+            # Contact message replies: admin replies to public contact inquiries.
+            # Separate from customer chat (admin_notifications/chat_messages).
+            cur.execute(_translate_query("""
+                CREATE TABLE IF NOT EXISTS contact_message_replies (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    contact_message_id INT NOT NULL,
+                    admin_id INT NOT NULL,
+                    reply_content TEXT NOT NULL,
+                    email_sent TINYINT(1) NOT NULL DEFAULT 0,
+                    email_error TEXT NULL,
+                    email_sent_at DATETIME NULL,
+                    created_at DATETIME NOT NULL DEFAULT NOW(),
+                    FOREIGN KEY (contact_message_id) REFERENCES contact_messages(id),
+                    FOREIGN KEY (admin_id) REFERENCES admin_users(id)
+                )
+            """))
+            cur.execute(_translate_query("CREATE INDEX IF NOT EXISTS IX_contact_message_replies_contact ON contact_message_replies(contact_message_id)"))
+            cur.execute(_translate_query("CREATE INDEX IF NOT EXISTS IX_contact_message_replies_admin ON contact_message_replies(admin_id)"))
+            cur.execute(_translate_query("CREATE INDEX IF NOT EXISTS IX_contact_message_replies_created ON contact_message_replies(created_at)"))
             cur.execute(_translate_query("""
                 CREATE TABLE IF NOT EXISTS admin_notifications (
                     id INT AUTO_INCREMENT PRIMARY KEY,
@@ -1113,6 +1154,23 @@ def init_admin_notifications_table():
             """)
             cur.execute(_translate_query("CREATE INDEX IF NOT EXISTS IX_contact_inquiry_notifications_admin_unread ON contact_inquiry_notifications(admin_id, is_read)"))
             cur.execute(_translate_query("CREATE INDEX IF NOT EXISTS IX_contact_inquiry_notifications_created ON contact_inquiry_notifications(created_at)"))
+            # Contact message replies: admin replies to public contact inquiries.
+            # Separate from customer chat (admin_notifications/chat_messages).
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS contact_message_replies (
+                    id SERIAL PRIMARY KEY,
+                    contact_message_id INTEGER NOT NULL REFERENCES contact_messages(id),
+                    admin_id INTEGER NOT NULL REFERENCES admin_users(id),
+                    reply_content TEXT NOT NULL,
+                    email_sent BOOLEAN NOT NULL DEFAULT FALSE,
+                    email_error TEXT NULL,
+                    email_sent_at TIMESTAMP NULL,
+                    created_at TIMESTAMP NOT NULL DEFAULT NOW()
+                )
+            """)
+            cur.execute("CREATE INDEX IF NOT EXISTS IX_contact_message_replies_contact ON contact_message_replies(contact_message_id)")
+            cur.execute("CREATE INDEX IF NOT EXISTS IX_contact_message_replies_admin ON contact_message_replies(admin_id)")
+            cur.execute("CREATE INDEX IF NOT EXISTS IX_contact_message_replies_created ON contact_message_replies(created_at)")
             # Email notification queue: durable queue for outbound emails
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS email_notifications (
@@ -1196,7 +1254,7 @@ def create_contact_inquiry_notifications_bulk(admin_ids, contact_message_id: int
     try:
         conn = get_db_connection()
         cur = conn.cursor()
-        params = [(cid, aid, content) for aid in admin_ids]
+        params = [(contact_message_id, aid, content) for aid in admin_ids]
         if is_using_postgresql():
             cur.executemany(
                 """
@@ -2847,7 +2905,7 @@ def api_create_contact_message():
                 cur2.execute("SELECT id FROM contact_messages ORDER BY created_at DESC, id DESC LIMIT 1")
                 row = cur2.fetchone()
                 msg_id = row[0] if row else None
-            admin_ids = [a[0] for a in fetch_all("SELECT id FROM admin_users")]
+            admin_ids = [a["id"] for a in fetch_all("SELECT id FROM admin_users")]
             if msg_id and admin_ids:
                 create_contact_inquiry_notifications_bulk(admin_ids, msg_id,
                     f"New contact inquiry submitted.")
