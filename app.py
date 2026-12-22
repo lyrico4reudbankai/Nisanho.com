@@ -4,8 +4,11 @@ import secrets
 import sys
 import sqlite3
 import html
+import json
 import threading
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime, timedelta
 from functools import lru_cache, wraps
 from getpass import getpass
@@ -287,6 +290,13 @@ app.config.update(
     MAIL_DEFAULT_SENDER=os.getenv("MAIL_DEFAULT_SENDER"),
 )
 mail = Mail(app)
+
+# Email provider configuration
+# EMAIL_PROVIDER="resend" sends via Resend HTTPS API.
+# EMAIL_PROVIDER="smtp" (default) sends via Flask-Mail/SMTP.
+EMAIL_PROVIDER = os.getenv("EMAIL_PROVIDER", "smtp").lower()
+RESEND_API_KEY = os.getenv("RESEND_API_KEY")
+RESEND_FROM_EMAIL = os.getenv("RESEND_FROM_EMAIL")
 
 # Flask-Limiter configuration
 limiter = Limiter(
@@ -1628,8 +1638,8 @@ _email_worker_stop = threading.Event()
 _email_worker_wake = threading.Event()
 
 
-def _send_one_email(conn, row) -> bool:
-    """Send a single queued email via Flask-Mail. Returns True on success."""
+def _send_one_email_smtp(conn, row) -> bool:
+    """Send a single queued email via Flask-Mail/SMTP. Returns True on success."""
     try:
         with app.app_context():
             default_sender = app.config.get('MAIL_DEFAULT_SENDER') or app.config.get('MAIL_USERNAME')
@@ -1639,8 +1649,82 @@ def _send_one_email(conn, row) -> bool:
             mail.send(msg)
         return True
     except Exception as exc:
-        app.logger.warning(f"Failed to send email to {row['recipient']}: {exc}")
+        app.logger.warning(f"SMTP send failed to {row['recipient']}: {exc}")
         return False
+
+
+def _send_one_email_resend(conn, row) -> bool:
+    """Send a single queued email via the Resend HTTPS API. Returns True on success.
+
+    Never logs the API key. Only marks success when Resend confirms acceptance
+    with a 2xx HTTP response. Network errors, timeouts, and 4xx/5xx responses
+    are all treated as failures so the retry logic can kick in.
+    """
+    if not RESEND_API_KEY:
+        app.logger.warning("RESEND_API_KEY is not set; cannot send email via Resend")
+        return False
+    if not RESEND_FROM_EMAIL:
+        app.logger.warning("RESEND_FROM_EMAIL is not set; cannot send email via Resend")
+        return False
+
+    payload = {
+        "from": RESEND_FROM_EMAIL,
+        "to": [row["recipient"]],
+        "subject": row["subject"],
+        "html": row.get("html_body") or row["body"],
+        "text": row["body"],
+    }
+
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        "https://api.resend.com/emails",
+        data=data,
+        headers={
+            "Authorization": f"Bearer {RESEND_API_KEY}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            if 200 <= resp.status < 300:
+                body = resp.read().decode("utf-8")
+                try:
+                    result = json.loads(body)
+                    message_id = result.get("id")
+                    if message_id:
+                        app.logger.info(f"Resend accepted email to {row['recipient']} (message_id={message_id})")
+                    else:
+                        app.logger.info(f"Resend accepted email to {row['recipient']}")
+                except (json.JSONDecodeError, ValueError):
+                    app.logger.info(f"Resend accepted email to {row['recipient']}")
+                return True
+            else:
+                error_body = resp.read().decode("utf-8", errors="replace")
+                app.logger.warning(f"Resend API returned HTTP {resp.status} for {row['recipient']}: {error_body[:500]}")
+                return False
+    except urllib.error.HTTPError as exc:
+        error_body = exc.read().decode("utf-8", errors="replace")
+        app.logger.warning(f"Resend API HTTP error {exc.code} for {row['recipient']}: {error_body[:500]}")
+        return False
+    except urllib.error.URLError as exc:
+        app.logger.warning(f"Resend API network error for {row['recipient']}: {exc.reason}")
+        return False
+    except Exception as exc:
+        app.logger.warning(f"Resend API error for {row['recipient']}: {exc}")
+        return False
+
+
+def _send_one_email(conn, row) -> bool:
+    """Send a single queued email via the configured provider. Returns True on success.
+
+    EMAIL_PROVIDER="resend" routes through the Resend HTTPS API.
+    EMAIL_PROVIDER="smtp" (default) routes through Flask-Mail/SMTP.
+    """
+    if EMAIL_PROVIDER == "resend":
+        return _send_one_email_resend(conn, row)
+    return _send_one_email_smtp(conn, row)
 
 
 def _process_email_queue() -> None:
@@ -1740,7 +1824,7 @@ def _process_email_queue() -> None:
                             retry_sql = f"datetime({now_sql}, '+{backoff} seconds')"
                         cur.execute(_translate_query(
                             "UPDATE email_notifications SET status = 'pending', retry_count = ?, error_message = ?, next_retry_at = " + retry_sql + " WHERE id = ?"
-                        ), (retry_count, "SMTP send attempt failed", email_id))
+                        ), (retry_count, "Send attempt failed", email_id))
                         # Record the failure on the contact reply immediately so
                         # the admin sees "Email failed" and can retry; it is
                         # cleared to NULL when a later attempt succeeds.
@@ -1748,7 +1832,7 @@ def _process_email_queue() -> None:
                             if is_using_postgresql():
                                 cur.execute(
                                     "UPDATE contact_message_replies SET email_error = %s WHERE id = %s",
-                                    ("SMTP send attempt failed", rec["related_id"]),
+                                    ("Send attempt failed", rec["related_id"]),
                                 )
                             else:
                                 cur.execute(_translate_query(
@@ -1766,7 +1850,7 @@ def _process_email_queue() -> None:
 
 def _email_worker_loop() -> None:
     """Background worker loop: process pending emails every 10 seconds,
-    or immediately when woken by send_email(). SMTP sends happen in this
+    or immediately when woken by send_email(). Sends happen in this
     background thread, never in the HTTP request thread."""
     while not _email_worker_stop.is_set():
         # Wait up to 10s, or return immediately when send_email() sets the wake flag.

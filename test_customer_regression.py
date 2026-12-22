@@ -36,6 +36,7 @@ import os
 import sys
 import threading
 from unittest.mock import patch
+from urllib.error import URLError
 
 sys.path.insert(0, '/home/bankai/Downloads/nisanho')
 
@@ -3052,6 +3053,589 @@ def test_bi_admin_order_management_functional():
           f"status={resp.status_code}")
 
 
+# ---------------------------------------------------------------------------
+# Resend email provider tests (mocked HTTPS, no real emails sent)
+# ---------------------------------------------------------------------------
+class _MockUrlopenResponse:
+    """Mock for urllib.request.urlopen context manager return value."""
+    def __init__(self, status, body_bytes=b""):
+        self.status = status
+        self._body = body_bytes
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def read(self):
+        return self._body
+
+
+def _make_mock_urlopen(status=200, body=b'{"id":"resend_msg_123"}',
+                       side_effect=None):
+    """Return a mock for urllib.request.urlopen."""
+    def mock_open(req, timeout=None):
+        if side_effect is not None:
+            raise side_effect
+        return _MockUrlopenResponse(status, body)
+    return mock_open
+
+
+def _configure_resend(app_module, api_key="re_test_key_12345",
+                      from_email="noreply@nisanho.com"):
+    """Set module-level Resend config for testing."""
+    app_module.EMAIL_PROVIDER = "resend"
+    app_module.RESEND_API_KEY = api_key
+    app_module.RESEND_FROM_EMAIL = from_email
+
+
+def test_ba_resend_successful_acceptance():
+    """Resend API 2xx acceptance marks email as sent."""
+    print("\n=== Scenario BA: Resend successful acceptance ===")
+    import app as app_module
+    from app import (
+        send_email, _process_email_queue,
+        get_db_connection as _gdc, _translate_query as _tq,
+    )
+
+    # Reset worker state
+    app_module._email_worker_stop.set()
+    if app_module._email_worker_thread is not None:
+        app_module._email_worker_thread.join(timeout=5.0)
+    app_module._email_worker_stop.clear()
+    app_module._email_worker_thread = None
+
+    _configure_resend(app_module)
+    clear_pending_emails()
+    email = te.unique_email("custBA")
+    ok, err = send_email(email, "Resend success test", "Body",
+                         related_type="contact_reply", related_id=999)
+    check("send_email queues successfully via Resend", ok is True,
+          f"ok={ok}, err={err}")
+
+    conn = _gdc()
+    try:
+        cur = conn.cursor()
+        cur.execute(_tq(
+            "SELECT id, status, retry_count FROM email_notifications WHERE recipient = ? ORDER BY created_at DESC LIMIT 1"
+        ), (email,))
+        row = cur.fetchone()
+        check("Email queued as pending",
+              row is not None and rget(row, 1, 'status') == 'pending',
+              f"row={row}")
+        email_id = rget(row, 0, 'id') if row else None
+    finally:
+        conn.close()
+
+    with patch('urllib.request.urlopen', _make_mock_urlopen(200, b'{"id":"resend_msg_123"}')):
+        _process_email_queue()
+
+    conn = _gdc()
+    try:
+        cur = conn.cursor()
+        cur.execute(_tq(
+            "SELECT status, retry_count FROM email_notifications WHERE id = ?"
+        ), (email_id,))
+        row = cur.fetchone()
+        check("Status is sent after Resend acceptance",
+              row is not None and rget(row, 0, 'status') == 'sent',
+              f"row={row}")
+    finally:
+        conn.close()
+
+
+def test_bb_resend_auth_failure():
+    """Resend API 401 authentication failure is recorded as error."""
+    print("\n=== Scenario BB: Resend authentication failure ===")
+    import app as app_module
+    from app import (
+        send_email, _process_email_queue,
+        get_db_connection as _gdc, _translate_query as _tq,
+    )
+
+    app_module._email_worker_stop.set()
+    if app_module._email_worker_thread is not None:
+        app_module._email_worker_thread.join(timeout=5.0)
+    app_module._email_worker_stop.clear()
+    app_module._email_worker_thread = None
+
+    _configure_resend(app_module)
+    clear_pending_emails()
+    email = te.unique_email("custBB")
+    ok, err = send_email(email, "Resend auth failure test", "Body")
+    check("send_email queues successfully", ok is True, f"ok={ok}, err={err}")
+
+    conn = _gdc()
+    try:
+        cur = conn.cursor()
+        cur.execute(_tq(
+            "SELECT id FROM email_notifications WHERE recipient = ? ORDER BY created_at DESC LIMIT 1"
+        ), (email,))
+        row = cur.fetchone()
+        email_id = rget(row, 0, 'id') if row else None
+    finally:
+        conn.close()
+
+    # Resend returns 401 Unauthorized
+    with patch('urllib.request.urlopen',
+               _make_mock_urlopen(401, b'{"message":"Unauthorized"}')):
+        _process_email_queue()
+
+    conn = _gdc()
+    try:
+        cur = conn.cursor()
+        cur.execute(_tq(
+            "SELECT status, retry_count, error_message FROM email_notifications WHERE id = ?"
+        ), (email_id,))
+        row = cur.fetchone()
+        check("Status is pending for retry after auth failure",
+              row is not None and rget(row, 0, 'status') == 'pending',
+              f"row={row}")
+        check("retry_count incremented",
+              row is not None and rget(row, 1, 'retry_count') == 1,
+              f"row={row}")
+    finally:
+        conn.close()
+
+
+def test_bc_resend_invalid_api_key():
+    """Resend API 403 for invalid API key is recorded as error."""
+    print("\n=== Scenario BC: Resend invalid API key ===")
+    import app as app_module
+    from app import (
+        send_email, _process_email_queue,
+        get_db_connection as _gdc, _translate_query as _tq,
+    )
+
+    app_module._email_worker_stop.set()
+    if app_module._email_worker_thread is not None:
+        app_module._email_worker_thread.join(timeout=5.0)
+    app_module._email_worker_stop.clear()
+    app_module._email_worker_thread = None
+
+    _configure_resend(app_module, api_key="re_invalid_key")
+    clear_pending_emails()
+    email = te.unique_email("custBC")
+    ok, err = send_email(email, "Resend invalid key test", "Body")
+    check("send_email queues successfully", ok is True, f"ok={ok}, err={err}")
+
+    conn = _gdc()
+    try:
+        cur = conn.cursor()
+        cur.execute(_tq(
+            "SELECT id FROM email_notifications WHERE recipient = ? ORDER BY created_at DESC LIMIT 1"
+        ), (email,))
+        row = cur.fetchone()
+        email_id = rget(row, 0, 'id') if row else None
+    finally:
+        conn.close()
+
+    with patch('urllib.request.urlopen',
+               _make_mock_urlopen(403, b'{"message":"Invalid API key"}')):
+        _process_email_queue()
+
+    conn = _gdc()
+    try:
+        cur = conn.cursor()
+        cur.execute(_tq(
+            "SELECT status, retry_count FROM email_notifications WHERE id = ?"
+        ), (email_id,))
+        row = cur.fetchone()
+        check("Status is pending for retry",
+              row is not None and rget(row, 0, 'status') == 'pending',
+              f"row={row}")
+    finally:
+        conn.close()
+
+
+def test_bd_resend_missing_sender_config():
+    """Missing RESEND_FROM_EMAIL causes Resend send failure (not queuing failure)."""
+    print("\n=== Scenario BD: Resend missing sender config ===")
+    import app as app_module
+    from app import send_email, _send_one_email_resend
+
+    app_module._email_worker_stop.set()
+    if app_module._email_worker_thread is not None:
+        app_module._email_worker_thread.join(timeout=5.0)
+    app_module._email_worker_stop.clear()
+    app_module._email_worker_thread = None
+
+    app_module.EMAIL_PROVIDER = "resend"
+    app_module.RESEND_API_KEY = "re_test_key_12345"
+    app_module.RESEND_FROM_EMAIL = None  # missing sender
+
+    # send_email still queues (DB insert succeeds), but Resend send fails
+    ok, err = send_email(te.unique_email("custBD"), "Missing sender test", "Body")
+    check("send_email queues regardless of sender config", ok is True,
+          f"ok={ok}, err={err}")
+
+    # But _send_one_email_resend fails when sender is missing
+    row = {"recipient": "test@example.com", "subject": "Test", "body": "Body"}
+    result = _send_one_email_resend(None, row)
+    check("_send_one_email_resend fails when RESEND_FROM_EMAIL missing",
+          result is False, f"result={result}")
+
+
+def test_be_resend_http_4xx_error():
+    """Resend API 4xx client error is recorded as retryable failure."""
+    print("\n=== Scenario BE: Resend HTTP 4xx error ===")
+    import app as app_module
+    from app import (
+        send_email, _process_email_queue,
+        get_db_connection as _gdc, _translate_query as _tq,
+    )
+
+    app_module._email_worker_stop.set()
+    if app_module._email_worker_thread is not None:
+        app_module._email_worker_thread.join(timeout=5.0)
+    app_module._email_worker_stop.clear()
+    app_module._email_worker_thread = None
+
+    _configure_resend(app_module)
+    clear_pending_emails()
+    email = te.unique_email("custBE")
+    ok, err = send_email(email, "Resend 4xx test", "Body")
+    check("send_email queues successfully", ok is True, f"ok={ok}, err={err}")
+
+    conn = _gdc()
+    try:
+        cur = conn.cursor()
+        cur.execute(_tq(
+            "SELECT id FROM email_notifications WHERE recipient = ? ORDER BY created_at DESC LIMIT 1"
+        ), (email,))
+        row = cur.fetchone()
+        email_id = rget(row, 0, 'id') if row else None
+    finally:
+        conn.close()
+
+    with patch('urllib.request.urlopen',
+               _make_mock_urlopen(422, b'{"message":"Validation error"}')):
+        _process_email_queue()
+
+    conn = _gdc()
+    try:
+        cur = conn.cursor()
+        cur.execute(_tq(
+            "SELECT status, retry_count FROM email_notifications WHERE id = ?"
+        ), (email_id,))
+        row = cur.fetchone()
+        check("Status is pending for retry after 4xx",
+              row is not None and rget(row, 0, 'status') == 'pending',
+              f"row={row}")
+    finally:
+        conn.close()
+
+
+def test_bf_resend_http_5xx_error():
+    """Resend API 5xx server error is recorded as retryable failure."""
+    print("\n=== Scenario BF: Resend HTTP 5xx error ===")
+    import app as app_module
+    from app import (
+        send_email, _process_email_queue,
+        get_db_connection as _gdc, _translate_query as _tq,
+    )
+
+    app_module._email_worker_stop.set()
+    if app_module._email_worker_thread is not None:
+        app_module._email_worker_thread.join(timeout=5.0)
+    app_module._email_worker_stop.clear()
+    app_module._email_worker_thread = None
+
+    _configure_resend(app_module)
+    clear_pending_emails()
+    email = te.unique_email("custBF")
+    ok, err = send_email(email, "Resend 5xx test", "Body")
+    check("send_email queues successfully", ok is True, f"ok={ok}, err={err}")
+
+    conn = _gdc()
+    try:
+        cur = conn.cursor()
+        cur.execute(_tq(
+            "SELECT id FROM email_notifications WHERE recipient = ? ORDER BY created_at DESC LIMIT 1"
+        ), (email,))
+        row = cur.fetchone()
+        email_id = rget(row, 0, 'id') if row else None
+    finally:
+        conn.close()
+
+    with patch('urllib.request.urlopen',
+               _make_mock_urlopen(500, b'{"message":"Internal server error"}')):
+        _process_email_queue()
+
+    conn = _gdc()
+    try:
+        cur = conn.cursor()
+        cur.execute(_tq(
+            "SELECT status, retry_count FROM email_notifications WHERE id = ?"
+        ), (email_id,))
+        row = cur.fetchone()
+        check("Status is pending for retry after 5xx",
+              row is not None and rget(row, 0, 'status') == 'pending',
+              f"row={row}")
+    finally:
+        conn.close()
+
+
+def test_bg_resend_connection_timeout():
+    """Resend connection timeout is recorded as retryable failure."""
+    print("\n=== Scenario BG: Resend connection timeout ===")
+    import app as app_module
+    from app import (
+        send_email, _process_email_queue,
+        get_db_connection as _gdc, _translate_query as _tq,
+    )
+
+    app_module._email_worker_stop.set()
+    if app_module._email_worker_thread is not None:
+        app_module._email_worker_thread.join(timeout=5.0)
+    app_module._email_worker_stop.clear()
+    app_module._email_worker_thread = None
+
+    _configure_resend(app_module)
+    clear_pending_emails()
+    email = te.unique_email("custBG")
+    ok, err = send_email(email, "Resend timeout test", "Body")
+    check("send_email queues successfully", ok is True, f"ok={ok}, err={err}")
+
+    conn = _gdc()
+    try:
+        cur = conn.cursor()
+        cur.execute(_tq(
+            "SELECT id FROM email_notifications WHERE recipient = ? ORDER BY created_at DESC LIMIT 1"
+        ), (email,))
+        row = cur.fetchone()
+        email_id = rget(row, 0, 'id') if row else None
+    finally:
+        conn.close()
+
+    with patch('urllib.request.urlopen',
+               _make_mock_urlopen(side_effect=TimeoutError("timed out"))):
+        _process_email_queue()
+
+    conn = _gdc()
+    try:
+        cur = conn.cursor()
+        cur.execute(_tq(
+            "SELECT status, retry_count FROM email_notifications WHERE id = ?"
+        ), (email_id,))
+        row = cur.fetchone()
+        check("Status is pending for retry after timeout",
+              row is not None and rget(row, 0, 'status') == 'pending',
+              f"row={row}")
+    finally:
+        conn.close()
+
+
+def test_bh_resend_network_failure():
+    """Resend network failure (URLError) is recorded as retryable failure."""
+    print("\n=== Scenario BH: Resend network failure ===")
+    import app as app_module
+    from app import (
+        send_email, _process_email_queue,
+        get_db_connection as _gdc, _translate_query as _tq,
+    )
+
+    app_module._email_worker_stop.set()
+    if app_module._email_worker_thread is not None:
+        app_module._email_worker_thread.join(timeout=5.0)
+    app_module._email_worker_stop.clear()
+    app_module._email_worker_thread = None
+
+    _configure_resend(app_module)
+    clear_pending_emails()
+    email = te.unique_email("custBH")
+    ok, err = send_email(email, "Resend network failure test", "Body")
+    check("send_email queues successfully", ok is True, f"ok={ok}, err={err}")
+
+    conn = _gdc()
+    try:
+        cur = conn.cursor()
+        cur.execute(_tq(
+            "SELECT id FROM email_notifications WHERE recipient = ? ORDER BY created_at DESC LIMIT 1"
+        ), (email,))
+        row = cur.fetchone()
+        email_id = rget(row, 0, 'id') if row else None
+    finally:
+        conn.close()
+
+    with patch('urllib.request.urlopen',
+               _make_mock_urlopen(side_effect=URLError("Network unreachable"))):
+        _process_email_queue()
+
+    conn = _gdc()
+    try:
+        cur = conn.cursor()
+        cur.execute(_tq(
+            "SELECT status, retry_count FROM email_notifications WHERE id = ?"
+        ), (email_id,))
+        row = cur.fetchone()
+        check("Status is pending for retry after network failure",
+              row is not None and rget(row, 0, 'status') == 'pending',
+              f"row={row}")
+    finally:
+        conn.close()
+
+
+def test_bi_resend_missing_api_key():
+    """Missing RESEND_API_KEY causes send failure without retry loop."""
+    print("\n=== Scenario BI: Resend missing API key ===")
+    import app as app_module
+    from app import _send_one_email_resend
+
+    app_module.EMAIL_PROVIDER = "resend"
+    app_module.RESEND_API_KEY = None
+    app_module.RESEND_FROM_EMAIL = "noreply@nisanho.com"
+
+    # Build a minimal mock row
+    row = {"recipient": "test@example.com", "subject": "Test", "body": "Body"}
+
+    result = _send_one_email_resend(None, row)
+    check("send fails when RESEND_API_KEY missing", result is False,
+          f"result={result}")
+
+
+def test_bj_resend_contact_reply_status_update():
+    """Successful Resend delivery updates contact_message_replies.email_sent."""
+    print("\n=== Scenario BJ: Resend contact reply status update ===")
+    import app as app_module
+    from app import (
+        send_email, _save_contact_reply, _process_email_queue,
+        get_db_connection as _gdc, _translate_query as _tq,
+    )
+
+    app_module._email_worker_stop.set()
+    if app_module._email_worker_thread is not None:
+        app_module._email_worker_thread.join(timeout=5.0)
+    app_module._email_worker_stop.clear()
+    app_module._email_worker_thread = None
+
+    _configure_resend(app_module)
+
+    # Create a contact message reply first
+    from app import _init_email_table_sqlite
+    # We need a real contact_message_replies row. Use test setup via te.
+    admin_client = te.setup_test_client()
+    te.setup_test_admin()
+    te.login_admin(admin_client, te.TEST_ADMIN_EMAIL, te.TEST_ADMIN_PASSWORD)
+
+    email = te.unique_email("custBJ")
+    customer_client = te.setup_test_client()
+    te.register_customer(customer_client, email)
+    te.login_customer(customer_client, email)
+
+    # Customer sends contact inquiry
+    with customer_client.session_transaction() as sess:
+        csrf_token = sess.get('csrf_token')
+    resp = customer_client.post('/api/contact', json={
+        'fullName': 'Test Customer', 'email': email,
+        'subject': 'Test inquiry', 'message': 'Test message body',
+    }, follow_redirects=False)
+    check("Contact inquiry submitted", resp.status_code in (200, 201),
+          f"status={resp.status_code}")
+
+    # Get the contact message id
+    mid = te._latest_contact_message_id(email)
+    check("Contact message found", mid is not None)
+
+    # Admin sends a reply
+    with admin_client.session_transaction() as sess:
+        admin_csrf = sess.get('csrf_token')
+    resp = admin_client.post(f'/admin/messages/{mid}/reply', data={
+        'reply_content': 'Test reply from admin',
+        'csrf_token': admin_csrf,
+    }, follow_redirects=False)
+    check("Admin reply submitted", resp.status_code in (200, 302),
+          f"status={resp.status_code}")
+
+    # Verify reply was saved as pending
+    conn = _gdc()
+    try:
+        cur = conn.cursor()
+        cur.execute(_tq(
+            "SELECT id, email_sent, email_error FROM contact_message_replies ORDER BY id DESC LIMIT 1"
+        ))
+        row = cur.fetchone()
+        check("Reply saved as pending",
+              row is not None and rget(row, 1, 'email_sent') in (0, False) and rget(row, 2, 'email_error') is None,
+              f"row={row}")
+        reply_id = rget(row, 0, 'id') if row else None
+    finally:
+        conn.close()
+
+    # Process the email queue with Resend success
+    with patch('urllib.request.urlopen', _make_mock_urlopen(200, b'{"id":"resend_msg_bj"}')):
+        _process_email_queue()
+
+    # Verify reply status updated to sent
+    conn = _gdc()
+    try:
+        cur = conn.cursor()
+        cur.execute(_tq(
+            "SELECT email_sent, email_error, email_sent_at FROM contact_message_replies WHERE id = ?"
+        ), (reply_id,))
+        row = cur.fetchone()
+        check("Reply email_sent is True after Resend success",
+              row is not None and rget(row, 0, 'email_sent') in (1, True),
+              f"row={row}")
+        check("Reply email_error is None after success",
+              row is not None and rget(row, 1, 'email_error') is None,
+              f"row={row}")
+    finally:
+        conn.close()
+
+
+def test_bk_resend_no_false_sent():
+    """Resend failure never marks email as sent."""
+    print("\n=== Scenario BK: Resend no false sent ===")
+    import app as app_module
+    from app import (
+        send_email, _process_email_queue,
+        get_db_connection as _gdc, _translate_query as _tq,
+    )
+
+    app_module._email_worker_stop.set()
+    if app_module._email_worker_thread is not None:
+        app_module._email_worker_thread.join(timeout=5.0)
+    app_module._email_worker_stop.clear()
+    app_module._email_worker_thread = None
+
+    _configure_resend(app_module)
+    clear_pending_emails()
+    email = te.unique_email("custBK")
+    ok, err = send_email(email, "Resend no false sent test", "Body")
+    check("send_email queues successfully", ok is True, f"ok={ok}, err={err}")
+
+    conn = _gdc()
+    try:
+        cur = conn.cursor()
+        cur.execute(_tq(
+            "SELECT id FROM email_notifications WHERE recipient = ? ORDER BY created_at DESC LIMIT 1"
+        ), (email,))
+        row = cur.fetchone()
+        email_id = rget(row, 0, 'id') if row else None
+    finally:
+        conn.close()
+
+    # Simulate network failure - should NOT mark as sent
+    with patch('urllib.request.urlopen',
+               _make_mock_urlopen(side_effect=URLError("Network unreachable"))):
+        _process_email_queue()
+
+    conn = _gdc()
+    try:
+        cur = conn.cursor()
+        cur.execute(_tq(
+            "SELECT status FROM email_notifications WHERE id = ?"
+        ), (email_id,))
+        row = cur.fetchone()
+        check("Status is NOT sent after network failure",
+              row is not None and rget(row, 0, 'status') != 'sent',
+              f"row={row}")
+    finally:
+        conn.close()
+
+
 def run_all_tests():
 
     # Stop any leftover email worker from a previous test run to avoid DB locks
@@ -3125,6 +3709,17 @@ def run_all_tests():
     test_bg_customer_cannot_assign_order_to_another_customer()
     test_bh_login_redirect_returns_to_place_order()
     test_bi_admin_order_management_functional()
+    test_ba_resend_successful_acceptance()
+    test_bb_resend_auth_failure()
+    test_bc_resend_invalid_api_key()
+    test_bd_resend_missing_sender_config()
+    test_be_resend_http_4xx_error()
+    test_bf_resend_http_5xx_error()
+    test_bg_resend_connection_timeout()
+    test_bh_resend_network_failure()
+    test_bi_resend_missing_api_key()
+    test_bj_resend_contact_reply_status_update()
+    test_bk_resend_no_false_sent()
 
     print("\n" + "=" * 60)
     print(f"CUSTOMER REGRESSION RESULTS: {passed} PASSED, {failed} FAILED")
