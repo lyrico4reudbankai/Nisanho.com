@@ -4419,6 +4419,182 @@ def test_bu_import_init_failure_does_not_crash():
     stop_email_worker()
 
 
+def test_bv_stop_email_worker_resets_state():
+    """stop_email_worker() resets _email_worker_thread and _email_worker_started
+    only after confirming the thread has terminated."""
+    print("\n=== Scenario BV: Stop email worker resets state ===")
+    import app as app_module
+    from app import ensure_email_system, stop_email_worker
+
+    stop_email_worker()
+    app_module._email_system_initialized = False
+    app_module._email_worker_started = False
+    app_module._email_worker_thread = None
+
+    ensure_email_system()
+    first_thread = app_module._email_worker_thread
+    check("Worker is running before stop",
+          first_thread is not None and first_thread.is_alive(),
+          f"thread={first_thread}")
+    check("Worker started flag is True before stop",
+          app_module._email_worker_started is True,
+          f"started={app_module._email_worker_started}")
+
+    stop_email_worker()
+
+    # After stop, thread should not be alive
+    check("First worker thread is not alive after stop",
+          not first_thread.is_alive(),
+          f"thread_alive={first_thread.is_alive()}")
+    # State should be reset
+    check("Worker thread is None after stop",
+          app_module._email_worker_thread is None,
+          f"thread={app_module._email_worker_thread}")
+    check("Worker started flag is False after stop",
+          app_module._email_worker_started is False,
+          f"started={app_module._email_worker_started}")
+
+
+def test_bw_worker_restarts_after_stop():
+    """After stop_email_worker(), ensure_email_system() starts a new worker."""
+    print("\n=== Scenario BW: Worker restarts after stop ===")
+    import app as app_module
+    from app import ensure_email_system, stop_email_worker
+
+    stop_email_worker()
+    app_module._email_system_initialized = False
+    app_module._email_worker_started = False
+    app_module._email_worker_thread = None
+
+    ensure_email_system()
+    first_thread = app_module._email_worker_thread
+    check("Worker is running before stop",
+          first_thread is not None and first_thread.is_alive())
+
+    stop_email_worker()
+    check("First worker thread stopped",
+          not first_thread.is_alive())
+
+    # Reset stop event so a new thread can run
+    app_module._email_worker_stop.clear()
+    ensure_email_system()
+    second_thread = app_module._email_worker_thread
+
+    check("New worker thread started after stop",
+          second_thread is not None and second_thread.is_alive(),
+          f"thread={second_thread}")
+    check("New thread is different from old",
+          second_thread is not first_thread,
+          f"old_id={first_thread.ident}, new_id={second_thread.ident if second_thread else None}")
+    check("Worker started flag is True after restart",
+          app_module._email_worker_started is True,
+          f"started={app_module._email_worker_started}")
+
+    stop_email_worker()
+
+
+def test_bx_start_email_worker_sets_state_flags():
+    """start_email_worker() consistently updates _email_worker_started."""
+    print("\n=== Scenario BX: start_email_worker sets state flags ===")
+    import app as app_module
+    from app import start_email_worker, stop_email_worker
+
+    stop_email_worker()
+    app_module._email_system_initialized = False
+    app_module._email_worker_started = False
+    app_module._email_worker_thread = None
+
+    start_email_worker()
+
+    check("Worker thread is running after start_email_worker",
+          app_module._email_worker_thread is not None
+          and app_module._email_worker_thread.is_alive(),
+          f"thread={app_module._email_worker_thread}")
+    check("Worker started flag is True after start_email_worker",
+          app_module._email_worker_started is True,
+          f"started={app_module._email_worker_started}")
+
+    stop_email_worker()
+
+
+def test_by_health_endpoint_accurate_after_stop():
+    """Health endpoint reports worker_running=false and worker_started=false
+    after the worker has stopped."""
+    print("\n=== Scenario BY: Health endpoint accurate after stop ===")
+    import app as app_module
+    from app import ensure_email_system, stop_email_worker
+
+    client = te.setup_test_client()
+    te.setup_test_admin()
+    te.login_admin(client, te.TEST_ADMIN_EMAIL, te.TEST_ADMIN_PASSWORD)
+
+    stop_email_worker()
+    app_module._email_system_initialized = False
+    app_module._email_worker_started = False
+    app_module._email_worker_thread = None
+
+    ensure_email_system()
+    check("Worker running before stop",
+          app_module._email_worker_thread is not None
+          and app_module._email_worker_thread.is_alive())
+
+    stop_email_worker()
+    check("Worker thread reset after stop",
+          app_module._email_worker_thread is None)
+    check("Worker started flag reset after stop",
+          app_module._email_worker_started is False)
+
+    # Verify health endpoint reads accurate state
+    resp = client.get('/api/admin/email/worker-health', follow_redirects=False)
+    check("Health endpoint returns 200", resp.status_code == 200,
+          f"status={resp.status_code}")
+    data = resp.get_json()
+    check("Health worker_running is False after stop",
+          data.get('worker_running') is False,
+          f"worker_running={data.get('worker_running')}")
+    check("Health worker_started is False after stop",
+          data.get('worker_started') is False,
+          f"worker_started={data.get('worker_started')}")
+    check("Health does not expose API key",
+          'RESEND_API_KEY' not in str(data)
+          and 'api_key' not in str(data).lower())
+
+
+def test_bz_no_duplicate_worker_on_concurrent_start():
+    """Concurrent calls to ensure_email_system() do not create duplicate threads."""
+    print("\n=== Scenario BZ: No duplicate worker on concurrent start ===")
+    import app as app_module
+    from app import ensure_email_system, stop_email_worker
+    import threading as _threading
+
+    stop_email_worker()
+    app_module._email_system_initialized = False
+    app_module._email_worker_started = False
+    app_module._email_worker_thread = None
+
+    results = []
+    def call_ensure():
+        ensure_email_system()
+        with app_module._email_system_lock:
+            results.append(app_module._email_worker_thread.ident if app_module._email_worker_thread else None)
+
+    threads = [_threading.Thread(target=call_ensure) for _ in range(5)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    ids = [i for i in results if i is not None]
+    check("All calls returned the same thread id",
+          len(set(ids)) == 1,
+          f"ids={ids}")
+    check("Only one worker thread is alive",
+          sum(1 for t in _threading.enumerate()
+              if 'nisanho-email-worker' in t.name) == 1)
+
+    stop_email_worker()
+
+
 import threading as _threading
 
 
@@ -4519,6 +4695,11 @@ def run_all_tests():
     test_bs_send_email_ensures_worker_running()
     test_bt_import_starts_email_worker()
     test_bu_import_init_failure_does_not_crash()
+    test_bv_stop_email_worker_resets_state()
+    test_bw_worker_restarts_after_stop()
+    test_bx_start_email_worker_sets_state_flags()
+    test_by_health_endpoint_accurate_after_stop()
+    test_bz_no_duplicate_worker_on_concurrent_start()
 
     print("\n" + "=" * 60)
     print(f"CUSTOMER REGRESSION RESULTS: {passed} PASSED, {failed} FAILED")

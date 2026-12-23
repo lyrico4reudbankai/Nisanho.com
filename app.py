@@ -133,7 +133,11 @@ def ensure_email_system() -> None:
             )
             _email_worker_thread.start()
             _email_worker_started = True
-            app.logger.info("Email worker thread started")
+            # Verify the thread actually started; log a warning if not.
+            if _email_worker_thread.is_alive():
+                app.logger.info("Email worker thread started")
+            else:
+                app.logger.warning("Email worker thread failed to start; is_alive() returned False")
         else:
             app.logger.debug("Email worker thread already running")
 
@@ -1925,7 +1929,13 @@ def _email_worker_loop() -> None:
     cannot kill the worker.
     """
     app.logger.info("Email worker loop entering main cycle")
+    iteration = 0
     while not _email_worker_stop.is_set():
+        iteration += 1
+        app.logger.debug(
+            "Email worker loop iteration %d; waiting up to 10s for wake signal",
+            iteration,
+        )
         # Wait up to 10s, or return immediately when send_email() sets the wake flag.
         _email_worker_wake.wait(10.0)
         _email_worker_wake.clear()
@@ -1935,8 +1945,11 @@ def _email_worker_loop() -> None:
             _process_email_queue()
         except Exception:
             # Never let an unhandled exception kill the worker thread.
-            app.logger.exception("Email worker queue processing failed; continuing")
-    app.logger.info("Email worker loop exiting")
+            app.logger.exception(
+                "Email worker queue processing failed at iteration %d; continuing",
+                iteration,
+            )
+    app.logger.info("Email worker loop exiting after %d iterations", iteration)
 
 # Proactively ensure the email system (table + worker) is initialized at
 # module import time under Gunicorn (app:app), where main() is never executed.
@@ -1952,23 +1965,53 @@ except Exception:
 
 
 def start_email_worker() -> None:
-    """Start the background email worker thread (idempotent)."""
+    """Start the background email worker thread (idempotent).
+
+    Uses the same lock as ensure_email_system() so concurrent callers
+    cannot create duplicate worker threads. Updates _email_worker_started
+    whenever a new thread is created.
+    """
     ensure_email_system()
-    global _email_worker_thread
-    if _email_worker_thread is None or not _email_worker_thread.is_alive():
-        _email_worker_stop.clear()
-        _email_worker_thread = threading.Thread(target=_email_worker_loop, daemon=True, name="nisanho-email-worker")
-        _email_worker_thread.start()
+    global _email_worker_thread, _email_worker_started
+    with _email_system_lock:
+        if _email_worker_thread is None or not _email_worker_thread.is_alive():
+            _email_worker_stop.clear()
+            _email_worker_thread = threading.Thread(
+                target=_email_worker_loop,
+                daemon=True,
+                name="nisanho-email-worker",
+            )
+            _email_worker_thread.start()
+            _email_worker_started = True
+            app.logger.info("Email worker thread started via start_email_worker()")
+        else:
+            app.logger.debug("Email worker thread already running via start_email_worker()")
 
 
 def stop_email_worker() -> None:
-    """Stop the background email worker thread and wait for full termination."""
+    """Stop the background email worker thread and wait for full termination.
+
+    Signals the worker to stop, wakes it so it can observe the stop flag,
+    then joins. Only after confirming the thread has terminated are
+    _email_worker_thread and _email_worker_started reset, so the health
+    endpoint never reports stale state.
+    """
+    global _email_worker_thread, _email_worker_started
     _email_worker_stop.set()
     _email_worker_wake.set()
-    if _email_worker_thread is not None:
-        _email_worker_thread.join(timeout=10.0)
-        if _email_worker_thread.is_alive():
+    with _email_system_lock:
+        thread = _email_worker_thread
+    if thread is not None:
+        thread.join(timeout=10.0)
+        if thread.is_alive():
             app.logger.warning("Email worker thread did not terminate within 10s")
+            # Thread still alive; do not reset state yet.
+            return
+        # Thread terminated; now reset state so health is accurate.
+        with _email_system_lock:
+            _email_worker_thread = None
+            _email_worker_started = False
+        app.logger.info("Email worker thread stopped")
 
 
 def _update_contact_reply_email_status(reply_id, sent, error):
@@ -4965,7 +5008,12 @@ def api_admin_email_worker_health():
 
     Never exposes API keys, credentials, or other secrets.
     """
-    worker_alive = _email_worker_thread is not None and _email_worker_thread.is_alive()
+    # Read worker state under the lock to avoid a race between reading
+    # _email_worker_thread and calling is_alive() on it.
+    with _email_system_lock:
+        _thread = _email_worker_thread
+        worker_alive = _thread is not None and _thread.is_alive()
+        worker_started = _email_worker_started
     try:
         conn = get_db_connection()
         try:
@@ -4991,7 +5039,7 @@ def api_admin_email_worker_health():
         'ok': True,
         'email_system_initialized': _email_system_initialized,
         'worker_running': worker_alive,
-        'worker_started': _email_worker_started,
+        'worker_started': worker_started,
         'email_provider': EMAIL_PROVIDER,
         'resend_configured': bool(RESEND_API_KEY) and bool(RESEND_FROM_EMAIL),
         'resend_from_configured': bool(RESEND_FROM_EMAIL),
