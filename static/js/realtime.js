@@ -682,6 +682,14 @@ function initNisanhoRealtime() {
       if (isAdmin) {
         await softRefreshOrdersSection();
         await softRefreshConversationList();
+        try {
+          const r = await fetch('/api/admin/contact/unread-count', { headers: { 'Accept': 'application/json' } });
+          const d = await r.json();
+          if (d && d.ok) {
+            const el = document.getElementById('stat-contact-unread');
+            if (el) el.textContent = d.count;
+          }
+        } catch (e) {}
       }
       if (isCustomer) await loadCustomerConversations();
       syncRetryDelay = 30000;
@@ -729,6 +737,24 @@ function initNisanhoRealtime() {
     } else if (isCustomer) {
       softRefreshCustomerOrders();
     }
+  });
+
+  socket.on('contact_inquiry', (data) => {
+    if (!isAdmin || !data) return;
+    const id = data.id;
+    if (id && isSeen('contact-inquiry-' + id)) return;
+    try {
+      fetch('/api/admin/contact/unread-count', { headers: { 'Accept': 'application/json' } })
+        .then(r => r.json())
+        .then(d => {
+          if (d && d.ok) {
+            const el = document.getElementById('stat-contact-unread');
+            if (el) el.textContent = d.count;
+          }
+        }).catch(() => {});
+    } catch (e) {}
+    toast('New contact inquiry received', 'info');
+    playNotificationSound();
   });
 
   socket.on('chat_message', (payload) => {

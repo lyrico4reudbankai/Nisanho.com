@@ -3957,6 +3957,12 @@ def api_create_contact_message():
                     f"New contact inquiry submitted.")
         except Exception:
             app.logger.exception("Failed to create contact inquiry notification.")
+        # Notify admins in real time after the inquiry is committed.
+        try:
+            if msg_id:
+                socketio.emit("contact_inquiry", {"id": msg_id}, to="admins")
+        except Exception:
+            app.logger.exception("Failed to emit contact_inquiry event.")
         return jsonify({"ok": True}), 201
     except Exception:
         if conn:

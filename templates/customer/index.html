@@ -1191,7 +1191,7 @@
           To request a logistics service or submit an order, please log in to your Nisanho customer account first. If you don't have an account, create one to get started.
         </p>
         <div class="space-y-3 mx-auto max-w-sm">
-          <a href="{{ url_for('customer_login', next='/customer#place-order') }}" class="block w-full py-3 px-4 rounded-lg bg-orange hover:bg-orange-hover text-white text-center font-semibold shadow-md transition-all hover:-translate-y-0.5">
+          <a href="{{ url_for('customer_login', next='/customer#quote') }}" class="block w-full py-3 px-4 rounded-lg bg-orange hover:bg-orange-hover text-white text-center font-semibold shadow-md transition-all hover:-translate-y-0.5">
             <i class="fa-solid fa-right-to-bracket mr-2"></i>Log In
           </a>
           <a href="{{ url_for('customer_register') }}" class="block w-full py-3 px-4 rounded-lg border border-gray-300 text-center font-semibold text-gray-700 hover:bg-gray-50 transition-colors">
@@ -1199,7 +1199,7 @@
           </a>
         </div>
         <p class="mt-4 text-xs text-gray-400">
-          Already have an account? <a href="{{ url_for('customer_login', next='/customer#place-order') }}" class="text-orange hover:text-orange-hover font-medium">Log in here</a>.
+          Already have an account? <a href="{{ url_for('customer_login', next='/customer#quote') }}" class="text-orange hover:text-orange-hover font-medium">Log in here</a>.
         </p>
       </div>
       {% endif %}
@@ -1575,7 +1575,7 @@
       </p>
 
       <div class="space-y-3">
-        <a href="{{ url_for('customer_login', next='/customer#place-order') }}" class="block w-full py-3 px-4 rounded-lg bg-orange hover:bg-orange-hover text-white text-center font-semibold shadow-md transition-all hover:-translate-y-0.5">
+        <a href="{{ url_for('customer_login', next='/customer#quote') }}" class="block w-full py-3 px-4 rounded-lg bg-orange hover:bg-orange-hover text-white text-center font-semibold shadow-md transition-all hover:-translate-y-0.5">
           <i class="fa-solid fa-right-to-bracket mr-2"></i>Log In
         </a>
         <a href="{{ url_for('customer_register') }}" class="block w-full py-3 px-4 rounded-lg border border-gray-300 text-center font-semibold text-gray-700 hover:bg-gray-50 transition-colors">
@@ -1584,7 +1584,7 @@
       </div>
 
       <p class="mt-4 text-xs text-gray-400 text-center">
-        Already have an account? <a href="{{ url_for('customer_login', next='/customer#place-order') }}" class="text-orange hover:text-orange-hover font-medium">Log in here</a>.
+        Already have an account? <a href="{{ url_for('customer_login', next='/customer#quote') }}" class="text-orange hover:text-orange-hover font-medium">Log in here</a>.
       </p>
     </div>
   </div>
