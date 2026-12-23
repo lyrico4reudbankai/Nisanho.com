@@ -1,4 +1,5 @@
-﻿import os
+﻿import atexit
+import os
 import re
 import secrets
 import sys
@@ -166,8 +167,33 @@ _email_worker_wake = threading.Event()
 _email_worker_last_restart_time: float | None = None
 _EMAIL_WORKER_RESTART_COOLDOWN_SECONDS = 10.0
 
+# Background watchdog for the email worker. Unlike the HTTP request watchdog
+# (which only runs when a request arrives), this thread restarts a worker that
+# died while the process was otherwise idle. It never touches the queue, only
+# liveness, and uses exponential backoff (capped) so a repeatedly crashing
+# worker cannot cause a tight restart loop. Recovery is never permanently
+# paused: once the backoff cap is reached the supervisor keeps checking and
+# retrying at the cap interval, and the backoff resets after the worker has
+# stayed healthy for the healthy-window.
+_email_supervisor_enabled = os.getenv("EMAIL_SUPERVISOR_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off")
+_email_supervisor_thread = None
+_email_supervisor_stop = threading.Event()
+_email_supervisor_start_lock = threading.Lock()
+_email_supervisor_restart_count = 0          # cumulative successful restarts
+_email_supervisor_consecutive_restarts = 0   # successful restarts since healthy
+_email_supervisor_consecutive_attempts = 0   # attempts since healthy (drives backoff)
+_email_supervisor_last_restart_at: float | None = None       # monotonic, last successful restart
+_email_supervisor_last_restart_wall: datetime | None = None  # UTC, last successful restart
+_email_supervisor_last_attempt_at: float | None = None       # monotonic, last attempt (success/failure)
+_EMAIL_SUPERVISOR_INTERVAL_SECONDS = 5.0
+_EMAIL_SUPERVISOR_BACKOFF_BASE_SECONDS = 30.0
+_EMAIL_SUPERVISOR_BACKOFF_MAX_SECONDS = 600.0
+_EMAIL_SUPERVISOR_HEALTHY_RESET_SECONDS = 60.0
+_email_shutting_down = False
 
-def ensure_email_system() -> None:
+
+def ensure_email_system(start_supervisor: bool = True,
+                        ignore_restart_cooldown: bool = False) -> None:
     """Create email_notifications table and ensure the background worker is running.
 
     Safe to call from any thread; initialization happens at most once.
@@ -179,9 +205,20 @@ def ensure_email_system() -> None:
 
     This function is called from send_email() on every enqueue, so the worker
     is guaranteed to be running whenever there is mail to send.
+    start_supervisor=False is used by the supervisor itself so restarting the
+    worker cannot accidentally spawn a second supervisor thread.
+    ignore_restart_cooldown=True is used by the supervisor, which enforces its
+    own exponential backoff; the request path keeps the 10s cooldown.
     """
     global _email_system_initialized, _email_worker_started, _email_worker_thread, _email_worker_last_restart_time
+    if _email_shutting_down:
+        # Shutting down (atexit / Gunicorn worker_exit): never start workers.
+        return
     with _email_system_lock:
+        if _email_shutting_down:
+            # Re-check under the lock so a concurrent shutdown cannot be
+            # missed between the check above and starting the worker.
+            return
         # --- Database initialization (retried until it succeeds) ---
         if not _email_system_initialized:
             try:
@@ -211,10 +248,13 @@ def ensure_email_system() -> None:
             if _email_worker_started:
                 app.logger.warning("Email worker thread died; restarting")
                 # Restart cooldown: prevent endless restart loops if the worker
-                # repeatedly crashes. Only applies to restarts after a death
-                # (_email_worker_started is True), not the initial start.
+                # repeatedly crashes unexpectedly. Only applies to restarts
+                # after a death (_email_worker_started is True), not the initial
+                # start. The supervisor bypasses this via
+                # ignore_restart_cooldown and enforces its own backoff.
                 now = time.monotonic()
-                if _email_worker_last_restart_time is not None:
+                if (not ignore_restart_cooldown
+                        and _email_worker_last_restart_time is not None):
                     elapsed = now - _email_worker_last_restart_time
                     if elapsed < _EMAIL_WORKER_RESTART_COOLDOWN_SECONDS:
                         app.logger.warning(
@@ -238,6 +278,14 @@ def ensure_email_system() -> None:
                 app.logger.warning("Email worker thread failed to start; is_alive() returned False")
         else:
             app.logger.debug("Email worker thread already running")
+
+        # Keep the non-HTTP watchdog alive alongside the worker. This runs on
+        # every ensure() (not just worker starts) so a supervisor that died
+        # while the worker stayed alive is restarted too, while the
+        # start-supervisor=False calls from the supervisor itself cannot
+        # create a second one.
+        if start_supervisor and not _email_shutting_down:
+            _ensure_email_supervisor()
 
 
 def _init_email_table_postgresql() -> None:
@@ -1893,139 +1941,433 @@ def _send_one_email(conn, row) -> tuple[bool, str]:
     return _send_one_email_smtp_detailed(conn, row)
 
 
+def _connection_is_usable(conn) -> bool:
+    """Return True if the database connection can still run a trivial query."""
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT 1")
+        cur.fetchall()
+        cur.close()
+        return True
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return False
+
+
+def _process_one_email(conn, cur, rec) -> None:
+    """Send one queued email and persist its outcome.
+
+    The caller owns the transaction and commits immediately after this returns
+    successfully. Raises on database errors so the caller can roll back this
+    row and continue with the next one. The provider outcome itself is never
+    raised: it is returned to the caller and stored as a retry/failure.
+
+    Delivery is at-least-once, not exactly-once: a retry reuses the row's
+    stable Resend idempotency key, but if the provider accepts an email and
+    the database commit then fails, a retry can still deliver it again.
+    """
+    success, error = _send_one_email(conn, rec)
+    email_id = rec["id"]
+    now_sql = "NOW()" if is_using_postgresql() else "CURRENT_TIMESTAMP"
+    if success:
+        if is_using_postgresql():
+            cur.execute(
+                "UPDATE email_notifications SET status = 'sent', sent_at = NOW(), error_message = NULL WHERE id = %s",
+                (email_id,),
+            )
+        else:
+            cur.execute(_translate_query(
+                "UPDATE email_notifications SET status = 'sent', sent_at = CURRENT_TIMESTAMP, error_message = NULL WHERE id = ?"
+            ), (email_id,))
+        # If this queued email is linked to a contact reply, mark the
+        # reply as delivered once the provider confirms (never before).
+        if rec.get("related_type") == "contact_reply" and rec.get("related_id"):
+            if is_using_postgresql():
+                cur.execute(
+                    "UPDATE contact_message_replies SET email_sent = TRUE, email_sent_at = NOW(), email_error = NULL WHERE id = %s",
+                    (rec["related_id"],),
+                )
+            else:
+                cur.execute(_translate_query(
+                    "UPDATE contact_message_replies SET email_sent = 1, email_sent_at = CURRENT_TIMESTAMP, email_error = NULL WHERE id = ?"
+                ), (rec["related_id"],))
+    else:
+        retry_count = int(rec.get("retry_count") or 0) + 1
+        max_retries = int(rec.get("max_retries") or 3)
+        # Never invent a delivery result: store the provider's actual
+        # error so the admin sees what went wrong and can retry.
+        error_text = (error or "Send attempt failed")
+        if retry_count >= max_retries:
+            final_error = f"Max retries ({max_retries}) exceeded: {error_text[:500]}"
+            if is_using_postgresql():
+                cur.execute(
+                    "UPDATE email_notifications SET status = 'failed', error_message = %s, retry_count = %s WHERE id = %s",
+                    (final_error, retry_count, email_id),
+                )
+            else:
+                cur.execute(_translate_query(
+                    "UPDATE email_notifications SET status = 'failed', error_message = ?, retry_count = ? WHERE id = ?"
+                ), (final_error, retry_count, email_id))
+            app.logger.warning(f"Email {email_id} failed after {max_retries} retries: {error_text[:500]}")
+            # Persist the failure on the contact reply so the admin
+            # sees "Email failed" with the error and can retry.
+            if rec.get("related_type") == "contact_reply" and rec.get("related_id"):
+                if is_using_postgresql():
+                    cur.execute(
+                        "UPDATE contact_message_replies SET email_error = %s WHERE id = %s",
+                        (final_error, rec["related_id"]),
+                    )
+                else:
+                    cur.execute(_translate_query(
+                        "UPDATE contact_message_replies SET email_error = ? WHERE id = ?"
+                    ), (final_error, rec["related_id"]))
+        else:
+            backoff = min(60, 2 ** retry_count)
+            # MariaDB: inline SQL expression (bound datetime params
+            # raise MariaDB error 1292).
+            if is_using_mariadb() or is_using_mariadb_pymysql():
+                retry_sql = f"DATE_ADD({now_sql}, INTERVAL {backoff} SECOND)"
+                cur.execute(_translate_query(
+                    "UPDATE email_notifications SET status = 'pending', retry_count = ?, error_message = ?, next_retry_at = " + retry_sql + " WHERE id = ?"
+                ), (retry_count, error_text[:1000], email_id))
+            # PostgreSQL: datetime() is not a PostgreSQL function, so
+            # use a timezone-aware Python datetime parameter instead.
+            elif is_using_postgresql():
+                next_retry_at = datetime.now(timezone.utc) + timedelta(seconds=backoff)
+                cur.execute(
+                    "UPDATE email_notifications SET status = 'pending', retry_count = %s, error_message = %s, next_retry_at = %s WHERE id = %s",
+                    (retry_count, error_text[:1000], next_retry_at, email_id),
+                )
+            # SQLite: inline datetime() modifier.
+            else:
+                retry_sql = f"datetime({now_sql}, '+{backoff} seconds')"
+                cur.execute(_translate_query(
+                    "UPDATE email_notifications SET status = 'pending', retry_count = ?, error_message = ?, next_retry_at = " + retry_sql + " WHERE id = ?"
+                ), (retry_count, error_text[:1000], email_id))
+            # Record the failure on the contact reply immediately so
+            # the admin sees "Email failed" and can retry; it is
+            # cleared to NULL when a later attempt succeeds.
+            if rec.get("related_type") == "contact_reply" and rec.get("related_id"):
+                if is_using_postgresql():
+                    cur.execute(
+                        "UPDATE contact_message_replies SET email_error = %s WHERE id = %s",
+                        (error_text[:500], rec["related_id"]),
+                    )
+                else:
+                    cur.execute(_translate_query(
+                        "UPDATE contact_message_replies SET email_error = ? WHERE id = ?"
+                    ), (error_text[:500], rec["related_id"]))
+
+
 def _process_email_queue() -> None:
-    """Process one batch of pending email notifications."""
+    """Process pending emails, committing each row independently.
+
+    Each email is sent and its status update committed in its own transaction.
+    A failure on one row therefore never rolls back emails already sent in the
+    same batch, and the loop continues with the remaining rows. A fatal
+    database failure (dead/unusable connection) stops the batch and lets the
+    worker retry on the next wake/interval instead of looping on a broken
+    connection. Ordinary Exception errors are logged and swallowed so the
+    worker thread cannot die from a queue-processing error; fatal
+    SystemExit/KeyboardInterrupt still propagate so the worker loop can
+    terminate on a process-level control signal.
+
+    Delivery is at-least-once, not exactly-once: the stable Resend
+    idempotency key reduces duplicate delivery, but if the provider accepts
+    an email and the database commit then fails, a retry can deliver it
+    again. The queue prioritizes eventual delivery over suppressing a
+    possible duplicate.
+    """
+    conn = None
     try:
         conn = get_db_connection()
-        try:
-            cur = conn.cursor()
-            now_sql = "NOW()" if is_using_postgresql() else "CURRENT_TIMESTAMP"
-            if is_using_postgresql():
-                cur.execute(f"""
-                    SELECT id, recipient, subject, body, html_body, retry_count, max_retries,
-                           related_type, related_id
-                    FROM email_notifications
-                    WHERE status = 'pending' AND next_retry_at <= {now_sql}
-                    ORDER BY created_at ASC
-                    LIMIT 20
-                """)
-            else:
-                cur.execute(_translate_query(f"""
-                    SELECT id, recipient, subject, body, html_body, retry_count, max_retries,
-                           related_type, related_id
-                    FROM email_notifications
-                    WHERE status = 'pending' AND next_retry_at <= {now_sql}
-                    ORDER BY created_at ASC
-                    LIMIT 20
-                """))
-            rows = cur.fetchall()
-            # Extract column names BEFORE the loop: executing UPDATEs inside
-            # the loop sets cur.description to None, which would break column
-            # name extraction on subsequent iterations.
-            cols = [c[0] for c in cur.description]
-            for row in rows:
-                # PyMySQL DictCursor returns dicts; zip() would iterate keys
-                # and produce {col_name: col_name} -> int('retry_count') error.
-                rec = row if isinstance(row, dict) else dict(zip(cols, row))
-                email_id = rec["id"]
-                success, error = _send_one_email(conn, rec)
-                now_sql2 = "NOW()" if is_using_postgresql() else "CURRENT_TIMESTAMP"
-                if success:
-                    if is_using_postgresql():
-                        cur.execute(
-                            "UPDATE email_notifications SET status = 'sent', sent_at = NOW(), error_message = NULL WHERE id = %s",
-                            (email_id,),
-                        )
-                    else:
-                        cur.execute(_translate_query(
-                            "UPDATE email_notifications SET status = 'sent', sent_at = CURRENT_TIMESTAMP, error_message = NULL WHERE id = ?"
-                        ), (email_id,))
-                    # If this queued email is linked to a contact reply, mark the
-                    # reply as delivered once the provider confirms (never before).
-                    if rec.get("related_type") == "contact_reply" and rec.get("related_id"):
-                        if is_using_postgresql():
-                            cur.execute(
-                                "UPDATE contact_message_replies SET email_sent = TRUE, email_sent_at = NOW(), email_error = NULL WHERE id = %s",
-                                (rec["related_id"],),
-                            )
-                        else:
-                            cur.execute(_translate_query(
-                                "UPDATE contact_message_replies SET email_sent = 1, email_sent_at = CURRENT_TIMESTAMP, email_error = NULL WHERE id = ?"
-                            ), (rec["related_id"],))
-                else:
-                    retry_count = int(rec.get("retry_count") or 0) + 1
-                    max_retries = int(rec.get("max_retries") or 3)
-                    # Never invent a delivery result: store the provider's actual
-                    # error so the admin sees what went wrong and can retry.
-                    error_text = (error or "Send attempt failed")
-                    if retry_count >= max_retries:
-                        final_error = f"Max retries ({max_retries}) exceeded: {error_text[:500]}"
-                        if is_using_postgresql():
-                            cur.execute(
-                                "UPDATE email_notifications SET status = 'failed', error_message = %s, retry_count = %s WHERE id = %s",
-                                (final_error, retry_count, email_id),
-                            )
-                        else:
-                            cur.execute(_translate_query(
-                                "UPDATE email_notifications SET status = 'failed', error_message = ?, retry_count = ? WHERE id = ?"
-                            ), (final_error, retry_count, email_id))
-                        app.logger.warning(f"Email {email_id} failed after {max_retries} retries: {error_text[:500]}")
-                        # Persist the failure on the contact reply so the admin
-                        # sees "Email failed" with the error and can retry.
-                        if rec.get("related_type") == "contact_reply" and rec.get("related_id"):
-                            if is_using_postgresql():
-                                cur.execute(
-                                    "UPDATE contact_message_replies SET email_error = %s WHERE id = %s",
-                                    (final_error, rec["related_id"]),
-                                )
-                            else:
-                                cur.execute(_translate_query(
-                                    "UPDATE contact_message_replies SET email_error = ? WHERE id = ?"
-                                ), (final_error, rec["related_id"]))
-                    else:
-                        backoff = min(60, 2 ** retry_count)
-                        # MariaDB: inline SQL expression (bound datetime params
-                        # raise MariaDB error 1292).
-                        if is_using_mariadb() or is_using_mariadb_pymysql():
-                            retry_sql = f"DATE_ADD({now_sql}, INTERVAL {backoff} SECOND)"
-                            cur.execute(_translate_query(
-                                "UPDATE email_notifications SET status = 'pending', retry_count = ?, error_message = ?, next_retry_at = " + retry_sql + " WHERE id = ?"
-                            ), (retry_count, error_text[:1000], email_id))
-                        # PostgreSQL: datetime() is not a PostgreSQL function, so
-                        # use a timezone-aware Python datetime parameter instead.
-                        elif is_using_postgresql():
-                            next_retry_at = datetime.now(timezone.utc) + timedelta(seconds=backoff)
-                            cur.execute(
-                                "UPDATE email_notifications SET status = 'pending', retry_count = %s, error_message = %s, next_retry_at = %s WHERE id = %s",
-                                (retry_count, error_text[:1000], next_retry_at, email_id),
-                            )
-                        # SQLite: inline datetime() modifier.
-                        else:
-                            retry_sql = f"datetime({now_sql}, '+{backoff} seconds')"
-                            cur.execute(_translate_query(
-                                "UPDATE email_notifications SET status = 'pending', retry_count = ?, error_message = ?, next_retry_at = " + retry_sql + " WHERE id = ?"
-                            ), (retry_count, error_text[:1000], email_id))
-                        # Record the failure on the contact reply immediately so
-                        # the admin sees "Email failed" and can retry; it is
-                        # cleared to NULL when a later attempt succeeds.
-                        if rec.get("related_type") == "contact_reply" and rec.get("related_id"):
-                            if is_using_postgresql():
-                                cur.execute(
-                                    "UPDATE contact_message_replies SET email_error = %s WHERE id = %s",
-                                    (error_text[:500], rec["related_id"]),
-                                )
-                            else:
-                                cur.execute(_translate_query(
-                                    "UPDATE contact_message_replies SET email_error = ? WHERE id = ?"
-                                ), (error_text[:500], rec["related_id"]))
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            _release_db_connection(conn)
+        cur = conn.cursor()
+        now_sql = "NOW()" if is_using_postgresql() else "CURRENT_TIMESTAMP"
+        if is_using_postgresql():
+            cur.execute(f"""
+                SELECT id, recipient, subject, body, html_body, retry_count, max_retries,
+                       related_type, related_id
+                FROM email_notifications
+                WHERE status = 'pending' AND next_retry_at <= {now_sql}
+                ORDER BY created_at ASC
+                LIMIT 20
+            """)
+        else:
+            cur.execute(_translate_query(f"""
+                SELECT id, recipient, subject, body, html_body, retry_count, max_retries,
+                       related_type, related_id
+                FROM email_notifications
+                WHERE status = 'pending' AND next_retry_at <= {now_sql}
+                ORDER BY created_at ASC
+                LIMIT 20
+            """))
+        rows = cur.fetchall()
+        # Extract column names BEFORE the loop: executing UPDATEs inside
+        # the loop sets cur.description to None, which would break column
+        # name extraction on subsequent iterations.
+        cols = [c[0] for c in cur.description]
+        for row in rows:
+            if _email_shutting_down:
+                app.logger.info(
+                    "Email worker stopping batch early due to shutdown signal")
+                break
+            # PyMySQL DictCursor returns dicts; zip() would iterate keys
+            # and produce {col_name: col_name} -> int('retry_count') error.
+            rec = row if isinstance(row, dict) else dict(zip(cols, row))
+            try:
+                _process_one_email(conn, cur, rec)
+                conn.commit()
+            except Exception:
+                # Roll back just this email and keep going. The next row
+                # has its own transaction, so earlier commits stay durable.
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                app.logger.exception(
+                    "Email worker failed processing email id=%s; rolling back and continuing",
+                    rec.get("id"),
+                )
+                if not _connection_is_usable(conn):
+                    app.logger.exception("Email worker database connection is unusable; stopping batch")
+                    break
     except Exception:
         app.logger.exception("Email worker queue processing failed")
+    finally:
+        if conn is not None:
+            _release_db_connection(conn)
+
+
+def _email_supervisor_backoff_seconds() -> float:
+    """Exponential backoff for the next supervisor restart attempt.
+
+    Attempt 1 waits BASE seconds, then doubles per consecutive attempt up to
+    MAX. Zero consecutive attempts means the next attempt is immediate. The
+    counters reset after the worker has stayed healthy for the healthy window,
+    so a stable worker recovers immediately after its next failure.
+    """
+    if _email_supervisor_consecutive_attempts <= 0:
+        return 0.0
+    exponent = min(_email_supervisor_consecutive_attempts - 1, 16)
+    return min(_EMAIL_SUPERVISOR_BACKOFF_MAX_SECONDS,
+               _EMAIL_SUPERVISOR_BACKOFF_BASE_SECONDS * (2 ** exponent))
+
+
+def _email_supervisor_check() -> bool:
+    """Restart the email worker if it has died, independent of HTTP traffic.
+
+    This is the non-HTTP watchdog: it also runs when no request is arriving,
+    so a worker that dies while the site is idle recovers within one interval.
+    Returns True when a restart succeeded. Non-fatal exceptions are logged and
+    swallowed so the supervisor thread lives; SystemExit/KeyboardInterrupt are
+    re-raised (fatal process-level control exceptions).
+
+    Restart policy:
+    - the first attempt is immediate;
+    - subsequent attempts use exponential backoff: 30s, 60s, 120s, 240s, 480s,
+      then a 600s cap, and keep retrying at the cap. There is no permanent
+      pause after any number of restarts;
+    - consecutive counters reset after the worker has stayed alive for the
+      healthy window (60s), restoring immediate recovery;
+    - ensure_email_system() is the single lock-guarded starter, so only one
+      worker thread can exist per process.
+    """
+    global _email_supervisor_restart_count, _email_supervisor_consecutive_restarts
+    global _email_supervisor_consecutive_attempts, _email_supervisor_last_restart_at
+    global _email_supervisor_last_restart_wall, _email_supervisor_last_attempt_at
+    if (not _email_supervisor_enabled or _email_supervisor_stop.is_set()
+            or _email_shutting_down):
+        return False
+    try:
+        with _email_system_lock:
+            thread = _email_worker_thread
+            alive = thread is not None and thread.is_alive()
+            initialized = _email_system_initialized
+        now = time.monotonic()
+        if alive and initialized:
+            # Sustained healthy period: reset consecutive restarts/backoff.
+            if (_email_worker_last_restart_time is not None
+                    and now - _email_worker_last_restart_time
+                    >= _EMAIL_SUPERVISOR_HEALTHY_RESET_SECONDS):
+                if (_email_supervisor_consecutive_restarts
+                        or _email_supervisor_consecutive_attempts):
+                    app.logger.info(
+                        "Email worker healthy for %.0fs; resetting supervisor backoff",
+                        _EMAIL_SUPERVISOR_HEALTHY_RESET_SECONDS,
+                    )
+                _email_supervisor_consecutive_restarts = 0
+                _email_supervisor_consecutive_attempts = 0
+                _email_supervisor_last_attempt_at = None
+            return False
+        if not initialized:
+            # Treat initialization/startup as an attempt so a persistent init
+            # failure backs off instead of hammering the database.
+            _email_supervisor_last_attempt_at = now
+            _email_supervisor_consecutive_attempts += 1
+            app.logger.warning(
+                "Email supervisor attempting worker startup (attempt %d, next backoff %.0fs)",
+                _email_supervisor_consecutive_attempts,
+                _email_supervisor_backoff_seconds(),
+            )
+            ensure_email_system(start_supervisor=False, ignore_restart_cooldown=True)
+            new_thread = _email_worker_thread
+            if (new_thread is not None and new_thread.is_alive()
+                    and new_thread is not thread):
+                _email_supervisor_restart_count += 1
+                _email_supervisor_consecutive_restarts += 1
+                _email_supervisor_last_restart_at = now
+                _email_supervisor_last_restart_wall = datetime.now(timezone.utc)
+                return True
+            return False
+        # Dead worker: honor the exponential backoff (no cap-based pause).
+        backoff = _email_supervisor_backoff_seconds()
+        last_attempt = _email_supervisor_last_attempt_at
+        if backoff > 0 and last_attempt is not None:
+            elapsed = now - last_attempt
+            if elapsed < backoff:
+                app.logger.warning(
+                    "Email supervisor restart deferred: %.1fs of %.1fs backoff remaining",
+                    backoff - elapsed, backoff,
+                )
+                return False
+        # Attempt a restart. The supervisor owns backoff, so bypass the
+        # request-path cooldown; ensure() is still lock-guarded and idempotent.
+        old_thread = thread
+        _email_supervisor_last_attempt_at = now
+        _email_supervisor_consecutive_attempts += 1
+        ensure_email_system(start_supervisor=False, ignore_restart_cooldown=True)
+        new_thread = _email_worker_thread
+        if (new_thread is not None and new_thread is not old_thread
+                and new_thread.is_alive()):
+            _email_supervisor_restart_count += 1
+            _email_supervisor_consecutive_restarts += 1
+            _email_supervisor_last_restart_at = now
+            _email_supervisor_last_restart_wall = datetime.now(timezone.utc)
+            app.logger.warning(
+                "Email supervisor restarted dead worker (successful restarts=%d, consecutive=%d, next backoff=%.0fs)",
+                _email_supervisor_restart_count,
+                _email_supervisor_consecutive_restarts,
+                _email_supervisor_backoff_seconds(),
+            )
+            return True
+        app.logger.warning(
+            "Email supervisor restart attempt %d did not produce a live worker; backing off %.0fs",
+            _email_supervisor_consecutive_attempts,
+            _email_supervisor_backoff_seconds(),
+        )
+        return False
+    except (SystemExit, KeyboardInterrupt):
+        # Fatal process-level control exception: do not swallow it or convert
+        # it into endless recovery. Re-raise after the state above is consistent.
+        raise
+    except BaseException:
+        try:
+            app.logger.exception("Email supervisor check failed; continuing")
+        except Exception:
+            pass
+        return False
+
+
+def _email_supervisor_loop() -> None:
+    """Supervisor thread entry point: liveness checks every few seconds."""
+    while True:
+        if (not _email_supervisor_enabled or _email_supervisor_stop.is_set()
+                or _email_shutting_down):
+            try:
+                app.logger.info("Email supervisor thread exiting")
+            except Exception:
+                pass
+            return
+        try:
+            _email_supervisor_check()
+        except (SystemExit, KeyboardInterrupt):
+            # Fatal process-level control exception: do not swallow or loop.
+            raise
+        except BaseException:
+            try:
+                app.logger.exception(
+                    "Email supervisor loop unexpected non-fatal error; continuing")
+            except Exception:
+                pass
+        if _email_supervisor_stop.wait(_EMAIL_SUPERVISOR_INTERVAL_SECONDS):
+            return
+
+
+def _ensure_email_supervisor() -> None:
+    """Start the supervisor thread exactly once (idempotent)."""
+    global _email_supervisor_thread
+    if not _email_supervisor_enabled or _email_shutting_down:
+        return
+    with _email_supervisor_start_lock:
+        if not _email_supervisor_enabled or _email_shutting_down:
+            return
+        if _email_supervisor_thread is not None and _email_supervisor_thread.is_alive():
+            return
+        _email_supervisor_stop.clear()
+        _email_supervisor_thread = threading.Thread(
+            target=_email_supervisor_loop,
+            daemon=True,
+            name="nisanho-email-supervisor",
+        )
+        _email_supervisor_thread.start()
+        app.logger.info("Email supervisor thread started")
+
+
+def _stop_email_supervisor(timeout: float = 5.0) -> None:
+    """Stop the supervisor thread and clear its state. Test/teardown helper."""
+    global _email_supervisor_thread
+    _email_supervisor_stop.set()
+    with _email_supervisor_start_lock:
+        thread = _email_supervisor_thread
+    if thread is not None:
+        thread.join(timeout=timeout)
+        if not thread.is_alive():
+            with _email_supervisor_start_lock:
+                _email_supervisor_thread = None
+
+
+def _begin_email_shutdown(timeout: float = 5.0) -> None:
+    """Stop the email worker/supervisor and prevent restarts.
+
+    Idempotent. Called from atexit and from Gunicorn's worker_exit hook so a
+    graceful/shutdown termination does not leave threads restarting or
+    processing after the application is going down. The shutdown flag makes
+    ensure_email_system() a no-op, so in-flight requests cannot resurrect the
+    worker during shutdown.
+    """
+    global _email_shutting_down
+    with _email_system_lock:
+        _email_shutting_down = True
+        worker = _email_worker_thread
+        with _email_supervisor_start_lock:
+            _email_shutting_down = True
+            supervisor = _email_supervisor_thread
+    _email_supervisor_stop.set()
+    _email_worker_stop.set()
+    _email_worker_wake.set()
+    if worker is not None:
+        worker.join(timeout=timeout)
+        if worker.is_alive():
+            app.logger.warning(
+                "Email worker did not stop within %.0fs during shutdown", timeout)
+    if supervisor is not None:
+        supervisor.join(timeout=min(timeout, 2.0))
+        if supervisor.is_alive():
+            app.logger.warning(
+                "Email supervisor did not stop within %.0fs during shutdown",
+                min(timeout, 2.0),
+            )
+    app.logger.info(
+        "Email system shutdown complete (worker_alive=%s supervisor_alive=%s)",
+        worker is not None and worker.is_alive(),
+        supervisor is not None and supervisor.is_alive(),
+    )
+
+
+atexit.register(_begin_email_shutdown)
 
 
 def _email_worker_loop() -> None:
@@ -2033,18 +2375,21 @@ def _email_worker_loop() -> None:
     or immediately when woken by send_email(). Sends happen in this
     background thread, never in the HTTP request thread.
 
-    The entire loop body is wrapped in exception handling so that no
-    exception (including at Event.wait() or logging calls) can kill the
-    worker thread silently. The loop only exits when _email_worker_stop
-    is set (e.g. by stop_email_worker()) or the process terminates.
+    The entire loop body is wrapped in exception handling so ordinary errors
+    (including at Event.wait() or logging calls) cannot kill the worker thread
+    silently. Fatal process-level control exceptions (SystemExit,
+    KeyboardInterrupt) are logged and re-raised rather than swallowed or
+    converted into endless recovery. The loop exits when _email_worker_stop is
+    set, shutdown has begun, or the process terminates.
     """
     iteration = 0
     startup_logged = False
     while True:
-        # Check stop flag at the top of each iteration so stop_email_worker()
-        # can terminate the loop promptly. The log is guarded so a logging or
-        # flushing failure cannot terminate this thread.
-        if _email_worker_stop.is_set():
+        # Check the stop/shutdown flags at the top of each iteration so
+        # stop_email_worker() or application shutdown can terminate the loop
+        # promptly. The log is guarded so a logging or flushing failure cannot
+        # terminate this thread.
+        if _email_worker_stop.is_set() or _email_shutting_down:
             try:
                 app.logger.info("Email worker loop exiting after %d iterations", iteration)
             except Exception:
@@ -2086,14 +2431,24 @@ def _email_worker_loop() -> None:
                     )
                 except Exception:
                     pass
-        except Exception:
-            # Catch any exception outside _process_email_queue() (e.g. at
-            # Event.wait(), logging, or state checks) so the worker never
-            # dies silently. Log the error and continue the loop. The logging
-            # call is guarded so a broken logger cannot re-raise here.
+        except (SystemExit, KeyboardInterrupt):
+            # Fatal process-level control exception: log diagnostics and
+            # re-raise instead of swallowing it or looping forever.
             try:
                 app.logger.exception(
-                    "Email worker loop unexpected error at iteration %d; continuing",
+                    "Email worker terminating on fatal exit/signal at iteration %d",
+                    iteration,
+                )
+            except Exception:
+                pass
+            raise
+        except BaseException:
+            # Non-fatal BaseException (e.g. GeneratorExit) outside
+            # _process_email_queue(): log diagnostics and continue. The
+            # logging call is guarded so a broken logger cannot re-raise.
+            try:
+                app.logger.exception(
+                    "Email worker loop unexpected non-fatal error at iteration %d; continuing",
                     iteration,
                 )
             except Exception:
@@ -5169,21 +5524,33 @@ def api_admin_email_worker_health():
         _thread = _email_worker_thread
         worker_alive = _thread is not None and _thread.is_alive()
         worker_started = _email_worker_started
+        supervisor_thread = _email_supervisor_thread
+        supervisor_running = supervisor_thread is not None and supervisor_thread.is_alive()
+        restart_count = _email_supervisor_restart_count
+        consecutive_restarts = _email_supervisor_consecutive_restarts
+        consecutive_attempts = _email_supervisor_consecutive_attempts
+        last_restart_at = _email_supervisor_last_restart_wall
+    supervisor_backoff = _email_supervisor_backoff_seconds()
     try:
         conn = get_db_connection()
         try:
             cur = conn.cursor()
             if is_using_postgresql():
                 cur.execute(
-                    "SELECT status, count(*) FROM email_notifications GROUP BY status"
+                    "SELECT status, COUNT(*) AS cnt FROM email_notifications GROUP BY status"
                 )
             else:
                 cur.execute(_translate_query(
-                    "SELECT status, count(*) FROM email_notifications GROUP BY status"
+                    "SELECT status, COUNT(*) AS cnt FROM email_notifications GROUP BY status"
                 ))
             status_counts = {}
             for row in cur.fetchall():
-                status_counts[row[0]] = row[1]
+                if isinstance(row, dict):
+                    # MariaDB/PostgreSQL drivers may return dict rows; use the
+                    # aliased column instead of positional indexes.
+                    status_counts[row.get("status")] = int(row.get("cnt") or 0)
+                else:
+                    status_counts[row[0]] = row[1]
         finally:
             _release_db_connection(conn)
     except Exception:
@@ -5195,6 +5562,12 @@ def api_admin_email_worker_health():
         'email_system_initialized': _email_system_initialized,
         'worker_running': worker_alive,
         'worker_started': worker_started,
+        'supervisor_running': supervisor_running,
+        'restart_count': restart_count,
+        'consecutive_restarts': consecutive_restarts,
+        'consecutive_attempts': consecutive_attempts,
+        'supervisor_backoff_seconds': supervisor_backoff,
+        'last_restart_at': last_restart_at.isoformat() if last_restart_at else None,
         'email_provider': EMAIL_PROVIDER,
         'resend_configured': bool(RESEND_API_KEY) and bool(RESEND_FROM_EMAIL),
         'resend_from_configured': bool(RESEND_FROM_EMAIL),

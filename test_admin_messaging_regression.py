@@ -22,6 +22,13 @@ from unittest.mock import patch
 sys.path.insert(0, '/home/bankai/Downloads/nisanho')
 
 from app import app, get_db_connection, _translate_query, generate_password_hash, socketio, init_sqlite_db
+import app as _app_module
+
+# Bulk scenarios manage email workers explicitly; keep the production watchdog
+# from restarting a worker mid-test.
+_app_module._stop_email_supervisor()
+_app_module._email_supervisor_enabled = False
+
 import test_e2e as te
 
 passed = 0

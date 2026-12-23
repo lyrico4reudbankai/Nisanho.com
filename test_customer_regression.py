@@ -40,8 +40,16 @@ from unittest.mock import patch
 from urllib.error import URLError
 
 sys.path.insert(0, '/home/bankai/Downloads/nisanho')
-
 from app import app, get_db_connection, _translate_query, fetch_one, init_sqlite_db
+import app as _app_module
+
+# Bulk suites manage email worker threads explicitly. The production watchdog
+# must not restart a worker mid-scenario (it would break kill/cooldown
+# assertions); supervisor-specific tests re-enable it and call the check
+# directly. The worker itself is unaffected by this flag.
+_app_module._stop_email_supervisor()
+_app_module._email_supervisor_enabled = False
+
 import test_e2e as te
 
 # Ensure SQLite dev tables exist (init_sqlite_db only runs in main()).
@@ -170,6 +178,33 @@ def clear_pending_emails():
         finally:
             _release_db_connection(conn)
     raise last_err
+
+
+def _stop_all_email_workers():
+    """Stop every email worker thread, including ones left by earlier tests.
+
+    The worker stop event is global, so this signals all workers and joins
+    them. Test-only cleanup for scenarios that assert global thread counts or
+    start from a clean slate; production behavior is unchanged.
+    """
+    import app as app_module
+    app_module._email_worker_stop.set()
+    app_module._email_worker_wake.set()
+    for t in list(_threading.enumerate()):
+        if t.name == 'nisanho-email-worker':
+            t.join(timeout=10.0)
+    app_module._email_worker_stop.clear()
+    app_module._email_worker_wake.clear()
+    app_module._email_worker_thread = None
+    app_module._email_worker_started = False
+    app_module._email_worker_last_restart_time = None
+    app_module._email_shutting_down = False
+    app_module._email_supervisor_restart_count = 0
+    app_module._email_supervisor_consecutive_restarts = 0
+    app_module._email_supervisor_consecutive_attempts = 0
+    app_module._email_supervisor_last_restart_at = None
+    app_module._email_supervisor_last_restart_wall = None
+    app_module._email_supervisor_last_attempt_at = None
 
 
 def customer_dashboard_orders(client):
@@ -4141,7 +4176,9 @@ def test_bm_no_duplicate_worker_threads():
     import app as app_module
     from app import ensure_email_system, stop_email_worker
 
-    stop_email_worker()
+    # Clean slate: earlier scenarios can leave worker threads alive if they
+    # replaced the current thread without stopping it.
+    _stop_all_email_workers()
     app_module._email_system_initialized = False
     app_module._email_worker_started = False
     app_module._email_worker_thread = None
@@ -4158,7 +4195,9 @@ def test_bm_no_duplicate_worker_threads():
           f"id1={thread_id_1}, id2={thread_id_2}")
     check("Only one worker thread is alive",
           sum(1 for t in _threading.enumerate()
-              if 'nisanho-email-worker' in t.name) == 1)
+              if 'nisanho-email-worker' in t.name) == 1,
+          f"threads={[(t.name, t.ident) for t in _threading.enumerate() if 'nisanho-email-worker' in t.name]} "
+          f"current={app_module._email_worker_thread.ident if app_module._email_worker_thread else None}")
 
     stop_email_worker()
 
@@ -4273,6 +4312,13 @@ def test_bp_worker_health_endpoint():
     check("Health includes worker_running field", 'worker_running' in data)
     check("Health includes pending_count", 'pending_count' in data)
     check("Health includes failed_count", 'failed_count' in data)
+    check("Health includes supervisor_running field", 'supervisor_running' in data)
+    check("Health includes restart counters",
+          'restart_count' in data and 'consecutive_restarts' in data)
+    check("Health includes last_restart_at",
+          'last_restart_at' in data
+          and (data['last_restart_at'] is None
+               or isinstance(data['last_restart_at'], str)))
     check("Health does not expose API key", 'RESEND_API_KEY' not in str(data)
           and 'api_key' not in str(data).lower())
 
@@ -4291,8 +4337,16 @@ def test_bq_db_init_failure_then_recovery():
     app_module._email_worker_started = False
     app_module._email_worker_thread = None
 
-    # Force first init to fail (tests run under MariaDB, so patch mariadb init)
-    with patch.object(app_module, '_init_email_table_mariadb',
+    # Force first init to fail for the active backend. Patching only the
+    # MariaDB initializer would leave SQLite init untouched and make the
+    # "not initialized" assertions pass/fail incorrectly depending on DB_TYPE.
+    if app_module.is_using_sqlite():
+        init_name = '_init_email_table_sqlite'
+    elif app_module.is_using_mariadb() or app_module.is_using_mariadb_pymysql():
+        init_name = '_init_email_table_mariadb'
+    else:
+        init_name = '_init_email_table_postgresql'
+    with patch.object(app_module, init_name,
                       side_effect=RuntimeError("Simulated table creation failure")):
         ensure_email_system()
     check("System not initialized after failed init",
@@ -5035,18 +5089,643 @@ def test_ch_production_startup_sequence_recovers_after_cooldown():
         app_module._email_worker_stop.clear()
 
 
+# ---------------------------------------------------------------------------
+# Scenarios CO-CU: per-email transaction isolation and the non-HTTP watchdog
+# ---------------------------------------------------------------------------
+
+def _supervisor_test_reset():
+    """Reset worker/supervisor globals and start a clean worker with the
+    supervisor thread stopped (direct checks re-enable it on demand)."""
+    import app as app_module
+    from app import ensure_email_system
+
+    _app_module._stop_email_supervisor()
+    app_module._email_supervisor_enabled = False
+    app_module._email_supervisor_stop.clear()
+    app_module._email_shutting_down = False
+    app_module._email_supervisor_restart_count = 0
+    app_module._email_supervisor_consecutive_restarts = 0
+    app_module._email_supervisor_consecutive_attempts = 0
+    app_module._email_supervisor_last_restart_at = None
+    app_module._email_supervisor_last_restart_wall = None
+    app_module._email_supervisor_last_attempt_at = None
+    _stop_all_email_workers()
+    app_module._email_system_initialized = False
+    app_module._email_worker_started = False
+    app_module._email_worker_thread = None
+    app_module._email_worker_last_restart_time = None
+    ensure_email_system()  # starts the worker; supervisor stays disabled
+    # ensure() records the startup as a restart; clear it so the supervisor
+    # cooldown does not mask the next simulated death.
+    app_module._email_worker_last_restart_time = None
+
+
+def _supervisor_test_teardown():
+    import app as app_module
+    from app import stop_email_worker
+
+    app_module._email_supervisor_enabled = False
+    app_module._email_supervisor_stop.set()
+    _app_module._stop_email_supervisor()
+    stop_email_worker()
+    app_module._email_supervisor_restart_count = 0
+    app_module._email_supervisor_consecutive_restarts = 0
+    app_module._email_supervisor_consecutive_attempts = 0
+    app_module._email_supervisor_last_restart_at = None
+    app_module._email_supervisor_last_restart_wall = None
+    app_module._email_supervisor_last_attempt_at = None
+    app_module._email_shutting_down = False
+    app_module._email_worker_last_restart_time = None
+
+
+def _simulate_worker_death():
+    """Kill the current worker thread without going through stop_email_worker
+    (which resets state and would make the death look like a clean stop)."""
+    import app as app_module
+
+    thread = app_module._email_worker_thread
+    app_module._email_worker_stop.set()
+    # The worker waits on _email_worker_wake, not the stop event, so wake it
+    # or a simulated death can take up to 10s to observe the stop.
+    app_module._email_worker_wake.set()
+    if thread is not None:
+        thread.join(timeout=5.0)
+    if not (thread is not None and thread.is_alive()):
+        app_module._email_worker_stop.clear()
+        app_module._email_worker_wake.clear()
+    app_module._email_worker_started = True
+    app_module._email_worker_thread = thread
+
+
+def test_co_per_email_isolation_on_batch_failure():
+    """A DB failure on one queued email must roll back only that row and
+    commit the emails before/after it (per-email transactions)."""
+    print("\n=== Scenario CO: Per-email isolation on batch failure ===")
+    import app as app_module
+    from app import (
+        send_email, _process_email_queue, ensure_email_system, stop_email_worker,
+        get_db_connection as _gdc, _translate_query as _tq,
+    )
+
+    stop_email_worker()
+    app_module._email_system_initialized = False
+    app_module._email_worker_started = False
+    app_module._email_worker_thread = None
+    app_module._email_worker_last_restart_time = None
+    ensure_email_system()
+    stop_email_worker()
+    clear_pending_emails()
+
+    a, b, c = (te.unique_email("coA"), te.unique_email("coB"), te.unique_email("coC"))
+    real_ensure = app_module.ensure_email_system
+    app_module.ensure_email_system = lambda: None  # queue without waking worker
+    try:
+        check("send_email queues A", send_email(a, "CO A", "body a")[0] is True)
+        check("send_email queues B", send_email(b, "CO B", "body b")[0] is True)
+        check("send_email queues C", send_email(c, "CO C", "body c")[0] is True)
+    finally:
+        app_module.ensure_email_system = real_ensure
+
+    real_send = app_module._send_one_email
+    real_one = app_module._process_one_email
+
+    def flaky_send(conn, rec):
+        # A/C succeed without touching the network; B fails at the provider.
+        if rec["recipient"] == b:
+            return False, "simulated provider failure"
+        return True, ""
+
+    def flaky_one(conn, cur, rec):
+        if rec["recipient"] == b:
+            # Apply B's retry update, then fail before the per-row commit,
+            # simulating a DB error on commit for this row only.
+            real_one(conn, cur, rec)
+            raise RuntimeError("simulated DB failure committing B")
+        return real_one(conn, cur, rec)
+
+    app_module._send_one_email = flaky_send
+    app_module._process_one_email = flaky_one
+    try:
+        _process_email_queue()
+    finally:
+        app_module._send_one_email = real_send
+        app_module._process_one_email = real_one
+
+    def status_for(recipient):
+        conn = _gdc()
+        try:
+            cur = conn.cursor()
+            cur.execute(_tq(
+                "SELECT status, retry_count, error_message FROM email_notifications "
+                "WHERE recipient = ? ORDER BY id DESC LIMIT 1"
+            ), (recipient,))
+            return cur.fetchone()
+        finally:
+            conn.close()
+
+    try:
+        ra, rb, rc = status_for(a), status_for(b), status_for(c)
+        check("Email A committed and sent before B failure",
+              ra is not None and rget(ra, 0, 'status') == 'sent', f"row={ra}")
+        check("Email B rolled back to pending (retry_count 0, no error)",
+              rb is not None and rget(rb, 0, 'status') == 'pending'
+              and rget(rb, 1, 'retry_count') == 0
+              and not rget(rb, 2, 'error_message'),
+              f"row={rb}")
+        check("Email C still processed after B failure",
+              rc is not None and rget(rc, 0, 'status') == 'sent', f"row={rc}")
+    finally:
+        # Remove test rows so a leftover retry cannot be picked up by a later
+        # test's worker, and leave no pending test mail behind.
+        conn = _gdc()
+        try:
+            cur = conn.cursor()
+            cur.execute(_tq(
+                "DELETE FROM email_notifications WHERE recipient IN (?, ?, ?)"
+            ), (a, b, c))
+            conn.commit()
+        finally:
+            conn.close()
+        stop_email_worker()
+
+
+def test_cq_supervisor_restarts_dead_worker_outside_http():
+    """The watchdog restarts a dead worker without any HTTP request."""
+    print("\n=== Scenario CQ: Supervisor restarts dead worker without HTTP ===")
+    import app as app_module
+    from app import ensure_email_system, stop_email_worker
+
+    _supervisor_test_reset()
+    try:
+        ensure_email_system()
+        check("Worker running before supervisor check",
+              app_module._email_worker_thread is not None
+              and app_module._email_worker_thread.is_alive())
+        _simulate_worker_death()
+        check("Worker is dead before supervisor check",
+              app_module._email_worker_thread is not None
+              and not app_module._email_worker_thread.is_alive())
+
+        app_module._email_supervisor_enabled = True
+        app_module._email_supervisor_stop.clear()
+        restarted = app_module._email_supervisor_check()
+        check("Supervisor restarted the worker without an HTTP request",
+              restarted is True)
+        check("New worker thread is alive",
+              app_module._email_worker_thread is not None
+              and app_module._email_worker_thread.is_alive())
+        check("Supervisor restart count incremented",
+              app_module._email_supervisor_restart_count == 1,
+              f"count={app_module._email_supervisor_restart_count}")
+        check("Supervisor consecutive restarts incremented",
+              app_module._email_supervisor_consecutive_restarts == 1,
+              f"consecutive={app_module._email_supervisor_consecutive_restarts}")
+        check("Supervisor last restart wall clock set",
+              app_module._email_supervisor_last_restart_wall is not None)
+    finally:
+        _supervisor_test_teardown()
+
+
+def test_cr_supervisor_exponential_backoff_no_permanent_pause():
+    """Backoff doubles and caps, but the supervisor keeps retrying forever.
+
+    There is no restart cap that pauses the watchdog permanently: after the
+    600s cap the next attempt is still made once the backoff elapses. A
+    sustained healthy period resets the backoff so recovery is immediate.
+    """
+    print("\n=== Scenario CR: Supervisor exponential backoff, no permanent pause ===")
+    import app as app_module
+    import time as _time
+    from app import ensure_email_system, stop_email_worker
+
+    _supervisor_test_reset()
+    try:
+        ensure_email_system()
+        app_module._email_worker_last_restart_time = None
+        app_module._email_supervisor_enabled = True
+        app_module._email_supervisor_stop.clear()
+
+        # Verify the real backoff sequence without waiting.
+        sequence = []
+        for attempts in range(0, 8):
+            app_module._email_supervisor_consecutive_attempts = attempts
+            sequence.append(app_module._email_supervisor_backoff_seconds())
+        check("Backoff sequence 0/30/60/120/240/480/600/600",
+              sequence == [0.0, 30.0, 60.0, 120.0, 240.0, 480.0, 600.0, 600.0],
+              f"sequence={sequence}")
+        # The sequence loop leaves attempts at 7; reset so the first real
+        # restart is immediate with the 30s backoff.
+        app_module._email_supervisor_consecutive_attempts = 0
+        app_module._email_supervisor_consecutive_restarts = 0
+        app_module._email_supervisor_last_attempt_at = None
+
+        # First restart is immediate (no attempts yet).
+        _simulate_worker_death()
+        check("First restart allowed immediately",
+              app_module._email_supervisor_check() is True)
+        check("Attempt count 1 after first",
+              app_module._email_supervisor_consecutive_attempts == 1)
+        check("Restart count 1 after first",
+              app_module._email_supervisor_restart_count == 1,
+              f"count={app_module._email_supervisor_restart_count}")
+
+        # Second death inside the 30s backoff is deferred and does not count.
+        _simulate_worker_death()
+        app_module._email_supervisor_last_attempt_at = _time.monotonic() - 5
+        check("Second restart deferred inside 30s backoff",
+              app_module._email_supervisor_check() is False)
+        check("Attempt count still 1 during backoff",
+              app_module._email_supervisor_consecutive_attempts == 1)
+
+        # Expire the 30s backoff: second restart, 60s backoff.
+        app_module._email_supervisor_last_attempt_at = _time.monotonic() - 31
+        check("Second restart after backoff expiry",
+              app_module._email_supervisor_check() is True)
+        check("Attempt count 2 after second",
+              app_module._email_supervisor_consecutive_attempts == 2)
+        check("Backoff 60s after second",
+              app_module._email_supervisor_backoff_seconds() == 60.0,
+              f"backoff={app_module._email_supervisor_backoff_seconds()}")
+
+        # Advance attempts and expiry: restart still happens at 120s backoff.
+        app_module._email_supervisor_consecutive_attempts = 3
+        _simulate_worker_death()
+        app_module._email_supervisor_last_attempt_at = _time.monotonic() - 121
+        check("Restart after 120s backoff expiry",
+              app_module._email_supervisor_check() is True)
+        check("Attempt count 4 after restart",
+              app_module._email_supervisor_consecutive_attempts == 4,
+              f"attempts={app_module._email_supervisor_consecutive_attempts}")
+        check("Backoff 240s after restart",
+              app_module._email_supervisor_backoff_seconds() == 240.0,
+              f"backoff={app_module._email_supervisor_backoff_seconds()}")
+
+        # At the 600s cap the backoff saturates but retries remain possible.
+        app_module._email_supervisor_consecutive_attempts = 7
+        _simulate_worker_death()
+        app_module._email_supervisor_last_attempt_at = _time.monotonic() - 601
+        check("Backoff capped at 600s",
+              app_module._email_supervisor_backoff_seconds() == 600.0,
+              f"backoff={app_module._email_supervisor_backoff_seconds()}")
+        check("No permanent pause: restart still attempted at cap",
+              app_module._email_supervisor_check() is True)
+        check("Attempt count 8 after capped restart",
+              app_module._email_supervisor_consecutive_attempts == 8,
+              f"attempts={app_module._email_supervisor_consecutive_attempts}")
+        check("Restart count 4 after capped restart",
+              app_module._email_supervisor_restart_count == 4,
+              f"count={app_module._email_supervisor_restart_count}")
+
+        # Sustained healthy period resets the backoff and counters.
+        app_module._email_worker_last_restart_time = _time.monotonic() - 61
+        check("Healthy worker needs no restart",
+              app_module._email_supervisor_check() is False)
+        check("Backoff resets to 0 after healthy period",
+              app_module._email_supervisor_backoff_seconds() == 0.0)
+        check("Consecutive attempts reset",
+              app_module._email_supervisor_consecutive_attempts == 0)
+        check("Consecutive restarts reset",
+              app_module._email_supervisor_consecutive_restarts == 0)
+    finally:
+        _supervisor_test_teardown()
+
+
+def test_cs_supervisor_dormant_when_stop_requested():
+    """An intentional stop must not be undone by the watchdog."""
+    print("\n=== Scenario CS: Supervisor dormant when stop requested ===")
+    import app as app_module
+    from app import ensure_email_system, stop_email_worker
+
+    _supervisor_test_reset()
+    try:
+        ensure_email_system()
+        app_module._email_worker_last_restart_time = None
+        _simulate_worker_death()
+        app_module._email_supervisor_enabled = True
+        app_module._email_supervisor_stop.set()  # stop requested
+        count_before = app_module._email_supervisor_restart_count
+        check("Supervisor does not restart while stop is set",
+              app_module._email_supervisor_check() is False)
+        check("Restart count unchanged while stopped",
+              app_module._email_supervisor_restart_count == count_before)
+        check("Worker remains dead/stopped",
+              app_module._email_worker_thread is not None
+              and not app_module._email_worker_thread.is_alive())
+    finally:
+        _supervisor_test_teardown()
+
+
+def test_ct_supervisor_no_restart_when_alive():
+    """The watchdog leaves a healthy worker alone and creates no duplicates."""
+    print("\n=== Scenario CT: Supervisor leaves healthy worker alone ===")
+    import app as app_module
+    from app import ensure_email_system, stop_email_worker
+
+    _supervisor_test_reset()
+    try:
+        ensure_email_system()
+        app_module._email_worker_last_restart_time = None
+        app_module._email_supervisor_enabled = True
+        app_module._email_supervisor_stop.clear()
+        before = app_module._email_worker_thread
+        check("Supervisor does not restart an alive worker",
+              app_module._email_supervisor_check() is False)
+        check("Same worker thread kept", app_module._email_worker_thread is before)
+        check("Restart count stays 0",
+              app_module._email_supervisor_restart_count == 0)
+        check("No duplicate worker threads",
+              sum(1 for t in _threading.enumerate()
+                  if 'nisanho-email-worker' in t.name) == 1)
+    finally:
+        _supervisor_test_teardown()
+
+
+def test_cu_worker_loop_fatal_vs_non_fatal_base_exception():
+    """Fatal SystemExit/KeyboardInterrupt terminate the worker; other
+    BaseExceptions are logged and the loop keeps running."""
+    print("\n=== Scenario CU: Worker loop fatal vs non-fatal BaseException ===")
+    import app as app_module
+    from app import _email_worker_loop, stop_email_worker
+    import time as _time
+
+    class NonFatalBaseException(BaseException):
+        pass
+
+    stop_email_worker()
+    app_module._email_system_initialized = False
+    app_module._email_worker_started = False
+    app_module._email_worker_thread = None
+    app_module._email_worker_last_restart_time = None
+    app_module._email_shutting_down = False
+    app_module._email_worker_stop.clear()
+    app_module._email_worker_wake.clear()
+
+    real_process = app_module._process_email_queue
+
+    def run_case(exc_type, expect_fatal):
+        calls = {"n": 0}
+
+        def flaky_process():
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise exc_type("simulated BaseException in worker loop")
+            return None
+
+        def poke():
+            end = _time.time() + 3.0
+            while _time.time() < end:
+                app_module._email_worker_wake.set()
+                _time.sleep(0.02)
+
+        app_module._process_email_queue = flaky_process
+        app_module._email_worker_stop.clear()
+        app_module._email_worker_wake.clear()
+        app_module._email_shutting_down = False
+        popper = threading.Thread(target=poke, daemon=True)
+        worker = threading.Thread(
+            target=_email_worker_loop, daemon=True,
+            name=f"test-worker-{exc_type.__name__.lower()}",
+        )
+        try:
+            popper.start()
+            worker.start()
+            deadline = _time.time() + 5.0
+            while _time.time() < deadline and worker.is_alive():
+                _time.sleep(0.05)
+            if expect_fatal:
+                check(f"Worker exits on {exc_type.__name__}", not worker.is_alive())
+                check(f"Worker does not continue after {exc_type.__name__}",
+                      calls["n"] == 1, f"calls={calls['n']}")
+            else:
+                check(f"Worker survives {exc_type.__name__}", worker.is_alive())
+                check(f"Worker continues after {exc_type.__name__}",
+                      calls["n"] >= 2, f"calls={calls['n']}")
+        finally:
+            app_module._process_email_queue = real_process
+            app_module._email_worker_stop.set()
+            worker.join(timeout=5.0)
+            app_module._email_worker_stop.clear()
+            app_module._email_worker_wake.clear()
+
+    try:
+        run_case(SystemExit, True)
+        run_case(KeyboardInterrupt, True)
+        run_case(NonFatalBaseException, False)
+    finally:
+        app_module._process_email_queue = real_process
+        app_module._email_worker_stop.set()
+        app_module._email_worker_wake.set()
+
+
+def test_cw_email_shutdown_stops_worker_and_blocks_restart():
+    """Shutdown stops both threads, sets the flag, and ensure_email_system()
+    becomes a no-op so the worker cannot be resurrected."""
+    print("\n=== Scenario CW: Email shutdown stops worker and blocks restart ===")
+    import app as app_module
+    from app import ensure_email_system, _begin_email_shutdown
+
+    _supervisor_test_reset()
+    try:
+        app_module._email_supervisor_enabled = True
+        app_module._email_supervisor_stop.clear()
+        ensure_email_system()  # starts worker + supervisor
+        worker_before = app_module._email_worker_thread
+        sup_before = app_module._email_supervisor_thread
+        check("Worker running before shutdown",
+              worker_before is not None and worker_before.is_alive())
+        check("Supervisor running before shutdown",
+              sup_before is not None and sup_before.is_alive())
+
+        _begin_email_shutdown()
+        _begin_email_shutdown()  # idempotent
+
+        check("Shutdown flag set", app_module._email_shutting_down is True)
+        check("Worker stopped by shutdown",
+              not (worker_before is not None and worker_before.is_alive()))
+        check("Supervisor stopped by shutdown",
+              not (sup_before is not None and sup_before.is_alive()))
+
+        _simulate_worker_death()
+        app_module._email_worker_stop.clear()
+        app_module._email_worker_wake.clear()
+        check("Restart blocked while shutting down",
+              app_module._email_supervisor_check() is False)
+        check("No live worker after blocked restart",
+              not (app_module._email_worker_thread is not None
+                   and app_module._email_worker_thread.is_alive()))
+
+        ensure_email_system()
+        check("ensure_email_system no-op during shutdown",
+              not (app_module._email_worker_thread is not None
+                   and app_module._email_worker_thread.is_alive()))
+    finally:
+        app_module._email_shutting_down = False
+        _supervisor_test_teardown()
+
+
+def test_cx_idempotency_key_stable_across_retry():
+    """A retried queue row keeps the same Resend idempotency key, so an
+    ambiguous retry is deduped instead of sent twice."""
+    print("\n=== Scenario CX: Idempotency key stable across retry ===")
+    import app as app_module
+    from app import (
+        send_email, _process_email_queue, ensure_email_system, stop_email_worker,
+        get_db_connection as _gdc, _translate_query as _tq,
+    )
+
+    stop_email_worker()
+    app_module._email_system_initialized = False
+    app_module._email_worker_started = False
+    app_module._email_worker_thread = None
+    app_module._email_worker_last_restart_time = None
+    ensure_email_system()
+    stop_email_worker()
+    clear_pending_emails()
+
+    email = te.unique_email("idem")
+    real_ensure = app_module.ensure_email_system
+    app_module.ensure_email_system = lambda: None  # queue without waking the worker
+    try:
+        ok, err = send_email(email, "Idem retry", "body")
+        check("Queue email for retry test", ok is True, f"ok={ok}, err={err}")
+    finally:
+        app_module.ensure_email_system = real_ensure
+
+    captured = []
+    real_send = app_module._send_one_email
+
+    def flaky_send(conn, rec):
+        captured.append(app_module._email_idempotency_key(rec))
+        if len(captured) == 1:
+            return False, "simulated ambiguous failure"
+        return True, ""
+
+    app_module._send_one_email = flaky_send
+    try:
+        _process_email_queue()
+        # Force the retried row to be immediately due again.
+        conn = _gdc()
+        try:
+            cur = conn.cursor()
+            if app_module.is_using_postgresql():
+                cur.execute("UPDATE email_notifications SET next_retry_at = NOW() WHERE recipient = %s", (email,))
+            else:
+                cur.execute(_tq("UPDATE email_notifications SET next_retry_at = CURRENT_TIMESTAMP WHERE recipient = ?"), (email,))
+            conn.commit()
+        finally:
+            app_module._release_db_connection(conn)
+        _process_email_queue()
+    finally:
+        app_module._send_one_email = real_send
+
+    check("Two attempts observed", len(captured) == 2, f"captured={captured}")
+    check("Idempotency key stable across retry",
+          len(captured) == 2 and captured[0] == captured[1],
+          f"keys={captured}")
+    check("Idempotency key derived from queue row id",
+          len(captured) == 2 and captured[0].startswith("email/"),
+          f"key={captured[0] if captured else None}")
+
+    def status_for(recipient):
+        conn = _gdc()
+        try:
+            cur = conn.cursor()
+            if app_module.is_using_postgresql():
+                cur.execute("SELECT status FROM email_notifications WHERE recipient = %s ORDER BY id DESC LIMIT 1", (recipient,))
+            else:
+                cur.execute(_tq("SELECT status FROM email_notifications WHERE recipient = ? ORDER BY id DESC LIMIT 1"), (recipient,))
+            return cur.fetchone()
+        finally:
+            app_module._release_db_connection(conn)
+
+    try:
+        row = status_for(email)
+        check("Email ends sent after retry",
+              row is not None and rget(row, 0, 'status') == 'sent', f"row={row}")
+    finally:
+        conn = _gdc()
+        try:
+            cur = conn.cursor()
+            if app_module.is_using_postgresql():
+                cur.execute("DELETE FROM email_notifications WHERE recipient = %s", (email,))
+            else:
+                cur.execute(_tq("DELETE FROM email_notifications WHERE recipient = ?"), (email,))
+            conn.commit()
+        finally:
+            app_module._release_db_connection(conn)
+        stop_email_worker()
+
+
+def test_cy_supervisor_singleton_no_duplicates():
+    """Exactly one supervisor and one email worker per process, including
+    across supervisor-driven restarts and repeated ensure() calls."""
+    print("\n=== Scenario CY: Supervisor/worker singleton ===")
+    import app as app_module
+    from app import ensure_email_system
+
+    _supervisor_test_reset()
+    try:
+        app_module._email_supervisor_enabled = True
+        app_module._email_supervisor_stop.clear()
+        ensure_email_system()
+        ensure_email_system()  # idempotent; must not start a second thread
+
+        def counts():
+            workers = sum(1 for t in _threading.enumerate()
+                          if t.name == 'nisanho-email-worker')
+            supervisors = sum(1 for t in _threading.enumerate()
+                              if t.name == 'nisanho-email-supervisor')
+            return workers, supervisors
+
+        workers, supervisors = counts()
+        check("Exactly one email worker", workers == 1, f"workers={workers}")
+        check("Exactly one supervisor", supervisors == 1, f"supervisors={supervisors}")
+
+        # Stop the supervisor thread so it cannot race the direct check below,
+        # but keep it enabled so _email_supervisor_check can still restart the
+        # worker. The supervisor singleton is re-verified after it is restarted.
+        app_module._email_supervisor_stop.set()
+        app_module._stop_email_supervisor()
+        app_module._email_supervisor_stop.clear()
+
+        _simulate_worker_death()
+        restarted = app_module._email_supervisor_check()
+        check("Supervisor check restarted worker", restarted is True,
+              f"restarted={restarted}")
+        workers, supervisors = counts()
+        check("Still exactly one email worker after restart",
+              workers == 1, f"workers={workers}")
+
+        # Restart the supervisor thread and verify the singleton again.
+        app_module._email_supervisor_enabled = True
+        app_module._email_supervisor_stop.clear()
+        ensure_email_system()
+        workers, supervisors = counts()
+        check("Exactly one email worker after supervisor restart",
+              workers == 1, f"workers={workers}")
+        check("Exactly one supervisor after supervisor restart",
+              supervisors == 1, f"supervisors={supervisors}")
+    finally:
+        _supervisor_test_teardown()
+
+
 def run_all_tests():
 
-    # Stop any leftover email worker from a previous test run to avoid DB locks
+    # Keep the production watchdog out of bulk scenarios: it must not restart
+    # workers that tests intentionally kill. Supervisor-specific tests
+    # re-enable it and call the check directly.
     try:
         import app as _app_module
-        _app_module._email_worker_stop.set()
-        if _app_module._email_worker_thread is not None:
-            _app_module._email_worker_thread.join(timeout=5.0)
-        _app_module._email_worker_stop.clear()
+        _app_module._stop_email_supervisor()
+        _app_module._email_supervisor_enabled = False
+    except Exception:
+        pass
+
+    # Stop any leftover email workers from a previous test run to avoid DB
+    # locks and thread-count leakage.
+    try:
+        _stop_all_email_workers()
         _app_module._email_system_initialized = False
-        _app_module._email_worker_thread = None
-        _app_module._email_worker_last_restart_time = None
     except Exception:
         pass
 
@@ -5146,6 +5825,15 @@ def run_all_tests():
     test_cf_logging_failure_does_not_kill_worker()
     test_cg_logging_handler_never_raises_and_is_idempotent()
     test_ch_production_startup_sequence_recovers_after_cooldown()
+    test_co_per_email_isolation_on_batch_failure()
+    test_cq_supervisor_restarts_dead_worker_outside_http()
+    test_cr_supervisor_exponential_backoff_no_permanent_pause()
+    test_cs_supervisor_dormant_when_stop_requested()
+    test_ct_supervisor_no_restart_when_alive()
+    test_cu_worker_loop_fatal_vs_non_fatal_base_exception()
+    test_cw_email_shutdown_stops_worker_and_blocks_restart()
+    test_cx_idempotency_key_stable_across_retry()
+    test_cy_supervisor_singleton_no_duplicates()
 
     print("\n" + "=" * 60)
     print(f"CUSTOMER REGRESSION RESULTS: {passed} PASSED, {failed} FAILED")
