@@ -1756,6 +1756,8 @@ try:
     init_admin_notifications_table()
 except Exception:
     app.logger.exception("Admin notifications schema init skipped at import")
+# Auth-version migration is defined later in this module; it is invoked at
+# the bottom of the module (and retried lazily at runtime if needed).
 
 
 def send_email(to: str, subject: str, body: str, html: str = None, related_type: str = None, related_id: int = None) -> tuple[bool, str | None]:
@@ -2957,6 +2959,11 @@ def create_admin_account(email):
 
 
 _AUTH_VERSION_COLUMN_CACHE = {}
+_AUTH_VERSION_MIGRATION_RETRIED = False
+_AUTH_VERSION_MIGRATION_LOCK = threading.Lock()
+_AUTH_VERSION_MIGRATION_COOLDOWN_SECONDS = 60.0
+_AUTH_VERSION_MIGRATION_LAST_ATTEMPT = None
+_AUTH_VERSION_MIGRATION_FAILED = False
 
 
 def _auth_table(table):
@@ -2966,10 +2973,8 @@ def _auth_table(table):
     return f"dbo.{table}"
 
 
-def _auth_version_column_exists(table):
-    """Cache whether the active backend's table has the auth_version column."""
-    if table in _AUTH_VERSION_COLUMN_CACHE:
-        return _AUTH_VERSION_COLUMN_CACHE[table]
+def _auth_version_column_exists_raw(table):
+    """Uncached check whether the active backend's table has auth_version."""
     exists = False
     try:
         if is_using_sqlite():
@@ -3004,8 +3009,50 @@ def _auth_version_column_exists(table):
     except Exception:
         app.logger.exception("Could not determine whether %s has an auth_version column.", table)
         exists = False
-    _AUTH_VERSION_COLUMN_CACHE[table] = exists
     return exists
+
+
+def _auth_version_column_exists(table):
+    """Cache whether the active backend's table has the auth_version column."""
+    global _AUTH_VERSION_MIGRATION_LAST_ATTEMPT, _AUTH_VERSION_MIGRATION_FAILED
+    if table in _AUTH_VERSION_COLUMN_CACHE:
+        return _AUTH_VERSION_COLUMN_CACHE[table]
+    exists = _auth_version_column_exists_raw(table)
+    if exists:
+        _AUTH_VERSION_COLUMN_CACHE[table] = True
+        return True
+    # Lazy, cooldown-gated retry so a failed/skipped migration does not silently
+    # disable session revocation, while avoiding a migration attempt on every
+    # request.
+    now = time.monotonic()
+    with _AUTH_VERSION_MIGRATION_LOCK:
+        if table in _AUTH_VERSION_COLUMN_CACHE:
+            return _AUTH_VERSION_COLUMN_CACHE[table]
+        exists = _auth_version_column_exists_raw(table)
+        if exists:
+            _AUTH_VERSION_COLUMN_CACHE[table] = True
+            return True
+        retry = (_AUTH_VERSION_MIGRATION_LAST_ATTEMPT is None
+                 or (now - _AUTH_VERSION_MIGRATION_LAST_ATTEMPT)
+                 >= _AUTH_VERSION_MIGRATION_COOLDOWN_SECONDS)
+        if retry:
+            _AUTH_VERSION_MIGRATION_LAST_ATTEMPT = now
+            try:
+                _ensure_auth_version_columns()
+            except Exception:
+                app.logger.exception("Auth-version migration retry failed for %s", table)
+            exists = _auth_version_column_exists_raw(table)
+            if not exists:
+                _AUTH_VERSION_MIGRATION_FAILED = True
+                app.logger.error(
+                    "auth_version column still missing on %s after migration; "
+                    "session revocation disabled until the migration succeeds.",
+                    table,
+                )
+            else:
+                _AUTH_VERSION_MIGRATION_FAILED = False
+        _AUTH_VERSION_COLUMN_CACHE[table] = exists
+        return exists
 
 
 def _validate_session_auth(table, user_id, auth_version):
@@ -3021,11 +3068,12 @@ def _validate_session_auth(table, user_id, auth_version):
     Socket.IO room membership without invalidating the browser session.
     """
     if not _auth_version_column_exists(table):
-        app.logger.warning(
-            "auth_version column missing on %s; session revocation disabled until the migration is applied.",
+        app.logger.error(
+            "auth_version column missing on %s; session revocation unavailable. "
+            "Migration failed or not applied; returning 503 until resolved.",
             table,
         )
-        return True, True
+        return False, False
     if auth_version is None:
         return False, True
     try:
@@ -3059,6 +3107,140 @@ def _bump_auth_version(table, user_id):
     finally:
         if conn:
             _release_db_connection(conn)
+
+
+def _ensure_auth_version_columns():
+    """Idempotently add auth_version columns to admin_users and customers.
+
+    Production tables created before auth_version was introduced lack the
+    column; CREATE TABLE IF NOT EXISTS never adds columns to existing tables,
+    so an explicit ALTER is required. Runs safely on every backend and is a
+    no-op when the column already exists. Never raises; failures are logged so
+    they are never silent. Duplicate-column errors from concurrent migrations
+    are treated as success.
+    """
+    with _AUTH_VERSION_MIGRATION_LOCK:
+        for table in ("admin_users", "customers"):
+            # Resolve whether the column exists.
+            exists = False
+            try:
+                if is_using_sqlite():
+                    conn = get_db_connection()
+                    try:
+                        cur = conn.cursor()
+                        cur.execute(f"PRAGMA table_info({table})")
+                        exists = any(row[1] == "auth_version" for row in cur.fetchall())
+                    finally:
+                        _release_db_connection(conn)
+                elif is_using_mariadb() or is_using_mariadb_pymysql():
+                    row = fetch_one(
+                        "SELECT COUNT(*) AS c FROM information_schema.COLUMNS "
+                        "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = 'auth_version'",
+                        (table,),
+                    )
+                    exists = bool(row and (row.get("c") if isinstance(row, dict) else row[0]))
+                elif is_using_postgresql():
+                    row = fetch_one(
+                        "SELECT COUNT(*) AS c FROM information_schema.COLUMNS "
+                        "WHERE TABLE_SCHEMA = CURRENT_SCHEMA() AND TABLE_NAME = ? AND COLUMN_NAME = 'auth_version'",
+                        (table,),
+                    )
+                    exists = bool(row and (row.get("c") if isinstance(row, dict) else row[0]))
+                else:
+                    row = fetch_one(
+                        "SELECT COUNT(*) AS c FROM INFORMATION_SCHEMA.COLUMNS "
+                        "WHERE TABLE_SCHEMA = 'dbo' AND TABLE_NAME = ? AND COLUMN_NAME = 'auth_version'",
+                        (table,),
+                    )
+                    exists = bool(row and (row.get("c") if isinstance(row, dict) else row[0]))
+            except Exception:
+                app.logger.exception("Could not check auth_version column on %s", table)
+                continue
+            if exists:
+                continue
+            # Table must exist before altering.
+            table_present = False
+            try:
+                if is_using_sqlite():
+                    conn = get_db_connection()
+                    try:
+                        cur = conn.cursor()
+                        cur.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+                        )
+                        table_present = cur.fetchone() is not None
+                    finally:
+                        _release_db_connection(conn)
+                elif is_using_mariadb() or is_using_mariadb_pymysql():
+                    row = fetch_one(
+                        "SELECT COUNT(*) AS c FROM information_schema.TABLES "
+                        "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?", (table,)
+                    )
+                    table_present = bool(row and (row.get("c") if isinstance(row, dict) else row[0]))
+                elif is_using_postgresql():
+                    row = fetch_one(
+                        "SELECT COUNT(*) AS c FROM information_schema.TABLES "
+                        "WHERE TABLE_SCHEMA = CURRENT_SCHEMA() AND TABLE_NAME = ?", (table,)
+                    )
+                    table_present = bool(row and (row.get("c") if isinstance(row, dict) else row[0]))
+                else:
+                    row = fetch_one(
+                        "SELECT COUNT(*) AS c FROM INFORMATION_SCHEMA.TABLES "
+                        "WHERE TABLE_SCHEMA = 'dbo' AND TABLE_NAME = ?", (table,)
+                    )
+                    table_present = bool(row and (row.get("c") if isinstance(row, dict) else row[0]))
+            except Exception:
+                app.logger.exception("Could not check existence of %s", table)
+                continue
+            if not table_present:
+                continue
+            try:
+                if is_using_sqlite():
+                    conn = get_db_connection()
+                    try:
+                        cur = conn.cursor()
+                        cur.execute(f"ALTER TABLE {table} ADD COLUMN auth_version INTEGER NOT NULL DEFAULT 0")
+                        conn.commit()
+                    finally:
+                        _release_db_connection(conn)
+                elif is_using_mariadb() or is_using_mariadb_pymysql():
+                    conn = get_db_connection()
+                    try:
+                        cur = conn.cursor()
+                        cur.execute(_translate_query(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS auth_version INT NOT NULL DEFAULT 0"))
+                        conn.commit()
+                    finally:
+                        _release_db_connection(conn)
+                elif is_using_postgresql():
+                    conn = get_db_connection()
+                    try:
+                        cur = conn.cursor()
+                        cur.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS auth_version INTEGER NOT NULL DEFAULT 0")
+                        conn.commit()
+                    finally:
+                        _release_db_connection(conn)
+                else:
+                    conn = get_db_connection()
+                    try:
+                        cur = conn.cursor()
+                        cur.execute(
+                            f"IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('dbo.{table}') AND name = 'auth_version') "
+                            f"ALTER TABLE dbo.{table} ADD auth_version INT NOT NULL DEFAULT 0"
+                        )
+                        conn.commit()
+                    finally:
+                        _release_db_connection(conn)
+                app.logger.info("Added auth_version column to %s", table)
+            except Exception as exc:
+                msg = str(exc).lower()
+                if ("duplicate column" in msg or "already exists" in msg
+                        or "duplicate column name" in msg or "column names in each table must be unique" in msg):
+                    app.logger.info("auth_version column already present on %s (concurrent migration)", table)
+                else:
+                    app.logger.exception("Failed to add auth_version column to %s", table)
+    # Invalidate the existence cache so callers see the new state.
+    _AUTH_VERSION_COLUMN_CACHE.pop("admin_users", None)
+    _AUTH_VERSION_COLUMN_CACHE.pop("customers", None)
 
 
 def login_required(view):
@@ -4793,6 +4975,18 @@ def health_full():
     checks["database"] = {"ok": db_ok, "error": db_error}
     set_health("db", db_ok, db_error)
 
+    # Auth-version migration status (session revocation availability).
+    auth_version_ok = False
+    try:
+        auth_version_ok = _auth_version_column_exists("admin_users")
+    except Exception as e:
+        db_error = str(e)[:200]
+    checks["auth_version"] = {
+        "ok": auth_version_ok,
+        "migration_failed": bool(_AUTH_VERSION_MIGRATION_FAILED),
+    }
+    set_health("auth_version", auth_version_ok)
+
     # Socket.IO
     sio_ok = socketio is not None
     checks["socketio"] = {"ok": sio_ok}
@@ -5933,6 +6127,10 @@ def main():
         init_admin_notifications_table()
     except Exception:
         app.logger.exception("Admin notifications table init skipped")
+    try:
+        _ensure_auth_version_columns()
+    except Exception:
+        app.logger.exception("Auth-version migration skipped")
     # Start the durable email notification worker (retry queue).
     # SMTP failures never block chat messaging; failed emails are retried.
     start_email_worker()
@@ -5975,6 +6173,12 @@ def main():
         debug=debug,
         allow_unsafe_werkzeug=True,
     )
+
+
+try:
+    _ensure_auth_version_columns()
+except Exception:
+    app.logger.exception("Auth-version migration skipped at import")
 
 
 if __name__ == "__main__":
