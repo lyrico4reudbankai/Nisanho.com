@@ -77,6 +77,9 @@ _RESPONSE_HEADER = "X-Correlation-ID"
 _email_system_initialized = False
 _email_system_lock = threading.Lock()
 _email_worker_started = False
+_email_worker_thread = None
+_email_worker_stop = threading.Event()
+_email_worker_wake = threading.Event()
 
 
 def ensure_email_system() -> None:
@@ -1653,9 +1656,6 @@ def send_email(to: str, subject: str, body: str, html: str = None, related_type:
 # ----------------------------------------------------------------------
 # Background email worker: durable retry queue for outbound emails
 # ----------------------------------------------------------------------
-_email_worker_thread = None
-_email_worker_stop = threading.Event()
-_email_worker_wake = threading.Event()
 
 
 def _email_idempotency_key(rec) -> str:
@@ -1937,6 +1937,18 @@ def _email_worker_loop() -> None:
             # Never let an unhandled exception kill the worker thread.
             app.logger.exception("Email worker queue processing failed; continuing")
     app.logger.info("Email worker loop exiting")
+
+# Proactively ensure the email system (table + worker) is initialized at
+# module import time under Gunicorn (app:app), where main() is never executed.
+# Without this, the background worker thread is only created lazily on the
+# first send_email() call, so a freshly restarted production process with no
+# queued email would never start the worker and emails would stay pending.
+# ensure_email_system() is idempotent: locks, initialized flag, and the
+# is_alive() guard prevent duplicate DB init and duplicate worker threads.
+try:
+    ensure_email_system()
+except Exception:
+    app.logger.exception("Email worker initialization skipped at import")
 
 
 def start_email_worker() -> None:

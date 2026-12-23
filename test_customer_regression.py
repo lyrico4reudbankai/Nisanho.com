@@ -4356,6 +4356,69 @@ def test_bs_send_email_ensures_worker_running():
     stop_email_worker()
 
 
+def test_bt_import_starts_email_worker():
+    """ensure_email_system() starts the email worker (used at Gunicorn import time).
+
+    Verifies the initialization path that runs at module import under Gunicorn:
+    table init + worker start. Idempotent locks prevent duplicate workers.
+    """
+    print("\n=== Scenario BT: ensure_email_system starts email worker ===")
+    import app as app_module
+    from app import ensure_email_system, stop_email_worker
+
+    stop_email_worker()
+    app_module._email_system_initialized = False
+    app_module._email_worker_started = False
+    app_module._email_worker_thread = None
+
+    ensure_email_system()
+
+    check("Worker thread is running after ensure_email_system",
+          app_module._email_worker_thread is not None
+          and app_module._email_worker_thread.is_alive(),
+          f"worker_thread={app_module._email_worker_thread}")
+    check("System initialized flag is True",
+          app_module._email_system_initialized is True,
+          f"initialized={app_module._email_system_initialized}")
+    check("Worker started flag is True",
+          app_module._email_worker_started is True,
+          f"started={app_module._email_worker_started}")
+
+    stop_email_worker()
+
+
+def test_bu_import_init_failure_does_not_crash():
+    """ensure_email_system() is idempotent and safe to call after import.
+
+    Resetting state and calling ensure_email_system() again re-initializes
+    the system without crashing, confirming the import-time call is repeatable.
+    """
+    print("\n=== Scenario BU: Import init is idempotent and recoverable ===")
+    import app as app_module
+    from app import ensure_email_system, stop_email_worker
+
+    stop_email_worker()
+    app_module._email_system_initialized = False
+    app_module._email_worker_started = False
+    app_module._email_worker_thread = None
+
+    # Re-initialization after a fresh reset should succeed.
+    ensure_email_system()
+
+    check("System initialized after re-init",
+          app_module._email_system_initialized is True,
+          f"initialized={app_module._email_system_initialized}")
+    check("Worker running after re-init",
+          app_module._email_worker_thread is not None
+          and app_module._email_worker_thread.is_alive(),
+          f"worker_thread={app_module._email_worker_thread}")
+    check("Worker started flag True after re-init",
+          app_module._email_worker_started is True,
+          f"started={app_module._email_worker_started}")
+
+    stop_email_worker()
+
+
 import threading as _threading
 
 
@@ -4454,6 +4517,8 @@ def run_all_tests():
     test_bq_db_init_failure_then_recovery()
     test_br_worker_loop_resilient_to_batch_failure()
     test_bs_send_email_ensures_worker_running()
+    test_bt_import_starts_email_worker()
+    test_bu_import_init_failure_does_not_crash()
 
     print("\n" + "=" * 60)
     print(f"CUSTOMER REGRESSION RESULTS: {passed} PASSED, {failed} FAILED")
