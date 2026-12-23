@@ -5,6 +5,7 @@ import sys
 import sqlite3
 import html
 import json
+import logging
 import threading
 import time
 import urllib.error
@@ -65,6 +66,68 @@ from reliability import (
 
 _RESPONSE_HEADER = "X-Correlation-ID"
 
+# ---------------------------------------------------------------------------
+# Logging configuration: ensure email worker lifecycle messages are flushed
+# immediately so they appear in Render logs (stdout/stderr may be block
+# buffered when not connected to a TTY).
+# ---------------------------------------------------------------------------
+_logging_configured = False
+
+
+class _FlushingStreamHandler(logging.StreamHandler):
+    """StreamHandler that flushes after every emit for production visibility."""
+
+    def emit(self, record):
+        super().emit(record)
+        self.flush()
+
+
+def _ensure_logging_configured() -> None:
+    """Ensure worker lifecycle messages flush immediately to stdout.
+
+    Does NOT remove or replace existing root handlers. Preserves Gunicorn
+    logging and compatibility with other logging integrations. Adds a
+    flushing StreamHandler only if one is not already present, and sets
+    the root level to INFO if it is currently unset (NOTSET).
+    """
+    global _logging_configured
+    if _logging_configured:
+        return
+    root = logging.getLogger()
+    # Add a flushing handler only if stdout is not already covered by an
+    # existing StreamHandler, to avoid duplicate output.
+    has_stdout_handler = any(
+        isinstance(h, logging.StreamHandler) and getattr(h, "stream", None) is sys.stdout
+        for h in root.handlers
+    )
+    if not has_stdout_handler:
+        handler = _FlushingStreamHandler(sys.stdout)
+        handler.setFormatter(
+            logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
+        )
+        root.addHandler(handler)
+    if root.level == logging.NOTSET:
+        root.setLevel(logging.INFO)
+    # Ensure existing StreamHandlers flush after every emit by wrapping
+    # their emit methods.
+    for h in root.handlers:
+        if isinstance(h, logging.StreamHandler) and not isinstance(h, _FlushingStreamHandler):
+            original_emit = h.emit
+            def _flushing_emit(record, _orig=original_emit, _h=h):
+                _orig(record)
+                try:
+                    _h.flush()
+                except Exception:
+                    pass
+            h.emit = _flushing_emit
+    _logging_configured = True
+
+
+# Call once at import time so worker logs are visible from the first Gunicorn
+# worker process.
+_ensure_logging_configured()
+
+
 # Cache for _translate_query results: DB type doesn't change at runtime,
 # so translated query strings can be reused across calls. Bounded at 128 entries
 # via functools.lru_cache to prevent unbounded memory growth in long-running
@@ -80,6 +143,8 @@ _email_worker_started = False
 _email_worker_thread = None
 _email_worker_stop = threading.Event()
 _email_worker_wake = threading.Event()
+_email_worker_last_restart_time: float | None = None
+_EMAIL_WORKER_RESTART_COOLDOWN_SECONDS = 10.0
 
 
 def ensure_email_system() -> None:
@@ -95,7 +160,7 @@ def ensure_email_system() -> None:
     This function is called from send_email() on every enqueue, so the worker
     is guaranteed to be running whenever there is mail to send.
     """
-    global _email_system_initialized, _email_worker_started, _email_worker_thread
+    global _email_system_initialized, _email_worker_started, _email_worker_thread, _email_worker_last_restart_time
     with _email_system_lock:
         # --- Database initialization (retried until it succeeds) ---
         if not _email_system_initialized:
@@ -125,6 +190,18 @@ def ensure_email_system() -> None:
         if _email_worker_thread is None or not _email_worker_thread.is_alive():
             if _email_worker_started:
                 app.logger.warning("Email worker thread died; restarting")
+                # Restart cooldown: prevent endless restart loops if the worker
+                # repeatedly crashes. Only applies to restarts after a death
+                # (_email_worker_started is True), not the initial start.
+                now = time.monotonic()
+                if _email_worker_last_restart_time is not None:
+                    elapsed = now - _email_worker_last_restart_time
+                    if elapsed < _EMAIL_WORKER_RESTART_COOLDOWN_SECONDS:
+                        app.logger.warning(
+                            "Email worker restart cooldown active: %.1fs remaining",
+                            _EMAIL_WORKER_RESTART_COOLDOWN_SECONDS - elapsed,
+                        )
+                        return
             _email_worker_stop.clear()
             _email_worker_thread = threading.Thread(
                 target=_email_worker_loop,
@@ -133,6 +210,7 @@ def ensure_email_system() -> None:
             )
             _email_worker_thread.start()
             _email_worker_started = True
+            _email_worker_last_restart_time = time.monotonic()
             # Verify the thread actually started; log a warning if not.
             if _email_worker_thread.is_alive():
                 app.logger.info("Email worker thread started")
@@ -347,6 +425,17 @@ def _reliability_before_request():
     cid = request.headers.get("X-Correlation-ID") or generate_correlation_id()
     set_correlation_id(cid)
     g._reliability_start = time.monotonic()
+
+    # Watchdog: ensure the background email worker is running. Fast-path
+    # check avoids lock acquisition and DB init in the common case where
+    # the system is already initialized and the worker thread is alive.
+    try:
+        if not _email_system_initialized:
+            ensure_email_system()
+        elif _email_worker_thread is None or not _email_worker_thread.is_alive():
+            ensure_email_system()
+    except Exception:
+        app.logger.exception("Email worker watchdog check failed")
 
 
 @app.after_request
@@ -1924,32 +2013,48 @@ def _email_worker_loop() -> None:
     or immediately when woken by send_email(). Sends happen in this
     background thread, never in the HTTP request thread.
 
-    The loop is resilient to per-batch failures: if _process_email_queue()
-    raises, the worker logs the error and continues, so a single bad email
-    cannot kill the worker.
+    The entire loop body is wrapped in exception handling so that no
+    exception (including at Event.wait() or logging calls) can kill the
+    worker thread silently. The loop only exits when _email_worker_stop
+    is set (e.g. by stop_email_worker()) or the process terminates.
     """
     app.logger.info("Email worker loop entering main cycle")
     iteration = 0
-    while not _email_worker_stop.is_set():
-        iteration += 1
-        app.logger.debug(
-            "Email worker loop iteration %d; waiting up to 10s for wake signal",
-            iteration,
-        )
-        # Wait up to 10s, or return immediately when send_email() sets the wake flag.
-        _email_worker_wake.wait(10.0)
-        _email_worker_wake.clear()
+    while True:
+        # Check stop flag at the top of each iteration so stop_email_worker()
+        # can terminate the loop promptly.
         if _email_worker_stop.is_set():
-            break
+            app.logger.info("Email worker loop exiting after %d iterations", iteration)
+            return
         try:
-            _process_email_queue()
-        except Exception:
-            # Never let an unhandled exception kill the worker thread.
-            app.logger.exception(
-                "Email worker queue processing failed at iteration %d; continuing",
+            iteration += 1
+            app.logger.debug(
+                "Email worker loop iteration %d; waiting up to 10s for wake signal",
                 iteration,
             )
-    app.logger.info("Email worker loop exiting after %d iterations", iteration)
+            # Wait up to 10s, or return immediately when send_email()
+            # sets the wake flag.
+            _email_worker_wake.wait(10.0)
+            _email_worker_wake.clear()
+            if _email_worker_stop.is_set():
+                app.logger.info("Email worker loop exiting after %d iterations", iteration)
+                return
+            try:
+                _process_email_queue()
+            except Exception:
+                # Never let an unhandled exception kill the worker thread.
+                app.logger.exception(
+                    "Email worker queue processing failed at iteration %d; continuing",
+                    iteration,
+                )
+        except Exception:
+            # Catch any exception outside _process_email_queue() (e.g. at
+            # Event.wait(), logging, or state checks) so the worker never
+            # dies silently. Log the error and continue the loop.
+            app.logger.exception(
+                "Email worker loop unexpected error at iteration %d; continuing",
+                iteration,
+            )
 
 # Proactively ensure the email system (table + worker) is initialized at
 # module import time under Gunicorn (app:app), where main() is never executed.
@@ -1972,7 +2077,7 @@ def start_email_worker() -> None:
     whenever a new thread is created.
     """
     ensure_email_system()
-    global _email_worker_thread, _email_worker_started
+    global _email_worker_thread, _email_worker_started, _email_worker_last_restart_time
     with _email_system_lock:
         if _email_worker_thread is None or not _email_worker_thread.is_alive():
             _email_worker_stop.clear()
@@ -1983,6 +2088,7 @@ def start_email_worker() -> None:
             )
             _email_worker_thread.start()
             _email_worker_started = True
+            _email_worker_last_restart_time = time.monotonic()
             app.logger.info("Email worker thread started via start_email_worker()")
         else:
             app.logger.debug("Email worker thread already running via start_email_worker()")
@@ -1996,7 +2102,7 @@ def stop_email_worker() -> None:
     _email_worker_thread and _email_worker_started reset, so the health
     endpoint never reports stale state.
     """
-    global _email_worker_thread, _email_worker_started
+    global _email_worker_thread, _email_worker_started, _email_worker_last_restart_time
     _email_worker_stop.set()
     _email_worker_wake.set()
     with _email_system_lock:
@@ -2005,13 +2111,19 @@ def stop_email_worker() -> None:
         thread.join(timeout=10.0)
         if thread.is_alive():
             app.logger.warning("Email worker thread did not terminate within 10s")
-            # Thread still alive; do not reset state yet.
+            # Thread still alive; do not reset _email_worker_thread or
+            # _email_worker_started yet, but clear cooldown so a subsequent
+            # restart attempt is not blocked by a stale timestamp.
+            _email_worker_last_restart_time = None
             return
         # Thread terminated; now reset state so health is accurate.
         with _email_system_lock:
             _email_worker_thread = None
             _email_worker_started = False
         app.logger.info("Email worker thread stopped")
+    # Always clear cooldown after a stop attempt so a subsequent restart
+    # is not blocked by a stale cooldown timestamp.
+    _email_worker_last_restart_time = None
 
 
 def _update_contact_reply_email_status(reply_id, sent, error):

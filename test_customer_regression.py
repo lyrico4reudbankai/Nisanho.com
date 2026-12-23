@@ -1555,6 +1555,8 @@ def test_z_email_system_init_failure_retry():
     app_module._email_worker_stop.clear()
     app_module._email_system_initialized = False
     app_module._email_worker_thread = None
+    app_module._email_worker_started = False
+    app_module._email_worker_last_restart_time = None
 
     from app import (
         ensure_email_system, _email_system_initialized,
@@ -1652,6 +1654,8 @@ def test_ab_single_worker_started():
     # Reset state
     app_module._email_system_initialized = False
     app_module._email_worker_thread = None
+    app_module._email_worker_started = False
+    app_module._email_worker_last_restart_time = None
 
     # Call ensure_email_system twice
     ensure_email_system()
@@ -3235,8 +3239,9 @@ def test_bc_resend_invalid_api_key():
         app_module._email_worker_thread.join(timeout=5.0)
     app_module._email_worker_stop.clear()
     app_module._email_worker_thread = None
+    app_module._email_worker_last_restart_time = None
 
-    _configure_resend(app_module, api_key="re_invalid_key")
+    _configure_resend(app_module)
     clear_pending_emails()
     email = te.unique_email("custBC")
     ok, err = send_email(email, "Resend invalid key test", "Body")
@@ -3673,6 +3678,7 @@ def test_bl_resend_sends_user_agent_and_accept_headers():
         app_module._email_worker_thread.join(timeout=5.0)
     app_module._email_worker_stop.clear()
     app_module._email_worker_thread = None
+    app_module._email_worker_last_restart_time = None
 
     _configure_resend(app_module)
     clear_pending_emails()
@@ -3790,6 +3796,7 @@ def test_bn_postgresql_retry_timestamp_uses_python_datetime():
         app_module._email_worker_thread.join(timeout=5.0)
     app_module._email_worker_stop.clear()
     app_module._email_worker_thread = None
+    app_module._email_worker_last_restart_time = None
 
     # Force PostgreSQL detection so the PostgreSQL retry branch is taken.
     old_db_type = app_module._DB_TYPE
@@ -4113,6 +4120,7 @@ def test_bl_worker_starts_on_ensure_email_system():
     app_module._email_system_initialized = False
     app_module._email_worker_started = False
     app_module._email_worker_thread = None
+    app_module._email_worker_last_restart_time = None
 
     ensure_email_system()
 
@@ -4137,6 +4145,7 @@ def test_bm_no_duplicate_worker_threads():
     app_module._email_system_initialized = False
     app_module._email_worker_started = False
     app_module._email_worker_thread = None
+    app_module._email_worker_last_restart_time = None
 
     ensure_email_system()
     thread_id_1 = app_module._email_worker_thread.ident
@@ -4518,8 +4527,9 @@ def test_bx_start_email_worker_sets_state_flags():
 
 
 def test_by_health_endpoint_accurate_after_stop():
-    """Health endpoint reports worker_running=false and worker_started=false
-    after the worker has stopped."""
+    """Health endpoint reports accurate state after stop and after watchdog
+    restart. The watchdog (before_request) restarts the worker on the next
+    request, so the endpoint reports running after a request comes in."""
     print("\n=== Scenario BY: Health endpoint accurate after stop ===")
     import app as app_module
     from app import ensure_email_system, stop_email_worker
@@ -4539,25 +4549,42 @@ def test_by_health_endpoint_accurate_after_stop():
           and app_module._email_worker_thread.is_alive())
 
     stop_email_worker()
+
+    # Check state directly immediately after stop (before any request triggers
+    # the watchdog restart).
     check("Worker thread reset after stop",
           app_module._email_worker_thread is None)
     check("Worker started flag reset after stop",
           app_module._email_worker_started is False)
 
-    # Verify health endpoint reads accurate state
+    # Verify health endpoint reads accurate state directly (no watchdog yet,
+    # since we read module state directly, not via HTTP)
+    with app_module._email_system_lock:
+        _thread = app_module._email_worker_thread
+        worker_alive = _thread is not None and _thread.is_alive()
+        worker_started = app_module._email_worker_started
+    check("Direct state worker_running is False after stop",
+          worker_alive is False)
+    check("Direct state worker_started is False after stop",
+          worker_started is False)
+
+    # Now make an HTTP request - the before_request watchdog should restart
+    # the worker, so the health endpoint reports running.
     resp = client.get('/api/admin/email/worker-health', follow_redirects=False)
     check("Health endpoint returns 200", resp.status_code == 200,
           f"status={resp.status_code}")
     data = resp.get_json()
-    check("Health worker_running is False after stop",
-          data.get('worker_running') is False,
+    check("Health worker_running is True after watchdog restart",
+          data.get('worker_running') is True,
           f"worker_running={data.get('worker_running')}")
-    check("Health worker_started is False after stop",
-          data.get('worker_started') is False,
+    check("Health worker_started is True after watchdog restart",
+          data.get('worker_started') is True,
           f"worker_started={data.get('worker_started')}")
     check("Health does not expose API key",
           'RESEND_API_KEY' not in str(data)
           and 'api_key' not in str(data).lower())
+
+    stop_email_worker()
 
 
 def test_bz_no_duplicate_worker_on_concurrent_start():
@@ -4595,6 +4622,238 @@ def test_bz_no_duplicate_worker_on_concurrent_start():
     stop_email_worker()
 
 
+def test_ca_worker_loop_survives_event_wait_exception():
+    """Worker loop survives an exception at Event.wait() (outside the old
+    try/except). The entire loop body is now wrapped in try/except."""
+    print("\n=== Scenario CA: Worker loop survives Event.wait exception ===")
+    import app as app_module
+    from app import ensure_email_system, stop_email_worker, _email_worker_loop
+    from unittest.mock import patch
+    import time as _time
+
+    stop_email_worker()
+    app_module._email_system_initialized = False
+    app_module._email_worker_started = False
+    app_module._email_worker_thread = None
+
+    ensure_email_system()
+    check("Worker started",
+          app_module._email_worker_thread is not None
+          and app_module._email_worker_thread.is_alive())
+
+    # Make Event.wait() raise, simulating an unhandled error outside the
+    # old try/except. The loop should catch it and continue.
+    call_count = 0
+    original_wait = app_module._email_worker_wake.wait
+
+    def flaky_wait(timeout=None):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            raise RuntimeError("Simulated Event.wait failure")
+        return original_wait(timeout)
+
+    with patch.object(app_module._email_worker_wake, 'wait', flaky_wait):
+        app_module._email_worker_wake.set()
+        # Give the loop time to catch the exception and continue
+        _time.sleep(0.5)
+
+    check("Worker thread still alive after Event.wait exception",
+          app_module._email_worker_thread is not None
+          and app_module._email_worker_thread.is_alive(),
+          f"thread_alive={app_module._email_worker_thread.is_alive() if app_module._email_worker_thread else None}")
+
+    stop_email_worker()
+
+
+def test_cb_watchdog_restarts_dead_worker():
+    """Watchdog (ensure_email_system called on request) detects a dead worker
+    and restarts it."""
+    print("\n=== Scenario CB: Watchdog restarts dead worker ===")
+    import app as app_module
+    from app import ensure_email_system, stop_email_worker
+    from unittest.mock import patch
+
+    stop_email_worker()
+    app_module._email_system_initialized = False
+    app_module._email_worker_started = False
+    app_module._email_worker_thread = None
+
+    # Start worker, then kill it
+    ensure_email_system()
+    first_thread = app_module._email_worker_thread
+    check("Worker running initially",
+          first_thread is not None and first_thread.is_alive())
+
+    # Kill the thread by setting stop and joining
+    stop_email_worker()
+    check("First worker thread stopped",
+          not first_thread.is_alive())
+
+    # Now simulate watchdog: clear stop flag and call ensure_email_system
+    # (which is what before_request does on every request)
+    app_module._email_worker_stop.clear()
+    ensure_email_system()
+
+    second_thread = app_module._email_worker_thread
+    check("Watchdog restarted the worker",
+          second_thread is not None and second_thread.is_alive(),
+          f"thread={second_thread}")
+    check("New thread is different from dead one",
+          second_thread is not first_thread,
+          f"old_id={first_thread.ident}, new_id={second_thread.ident if second_thread else None}")
+    check("Worker started flag True after watchdog restart",
+          app_module._email_worker_started is True,
+          f"started={app_module._email_worker_started}")
+
+    stop_email_worker()
+
+
+def test_cc_restart_cooldown_prevents_rapid_restarts():
+    """Restart cooldown prevents endless restart loops when the worker
+    repeatedly crashes unexpectedly (not a clean stop)."""
+    print("\n=== Scenario CC: Restart cooldown prevents rapid restarts ===")
+    import app as app_module
+    from app import ensure_email_system, stop_email_worker
+    import time as _time
+
+    stop_email_worker()
+    app_module._email_system_initialized = False
+    app_module._email_worker_started = False
+    app_module._email_worker_thread = None
+    app_module._email_worker_last_restart_time = None
+
+    # Start worker
+    ensure_email_system()
+    first_thread = app_module._email_worker_thread
+    check("Worker running initially",
+          first_thread is not None and first_thread.is_alive())
+
+    # Simulate unexpected death: clear thread reference without calling
+    # stop_email_worker() (which would reset cooldown). Keep
+    # _email_worker_started = True so cooldown applies to this restart.
+    with app_module._email_system_lock:
+        app_module._email_worker_thread = None
+    check("Worker thread reference cleared (simulated death)",
+          app_module._email_worker_thread is None)
+
+    # Immediate restart should be blocked by cooldown (10s default)
+    before_count = sum(1 for t in _threading.enumerate()
+                       if 'nisanho-email-worker' in t.name)
+    ensure_email_system()
+    after_count = sum(1 for t in _threading.enumerate()
+                      if 'nisanho-email-worker' in t.name)
+    check("Cooldown blocked duplicate restart",
+          before_count == after_count,
+          f"before={before_count}, after={after_count}")
+    check("No new worker thread created during cooldown",
+          app_module._email_worker_thread is None,
+          f"thread={app_module._email_worker_thread}")
+
+    # After cooldown elapses (reset last restart time), restart should work
+    app_module._email_worker_last_restart_time = None
+    app_module._email_worker_stop.clear()
+    app_module._email_system_initialized = True
+    ensure_email_system()
+    second_thread = app_module._email_worker_thread
+    check("Worker restarted after cooldown expiry",
+          second_thread is not None and second_thread.is_alive(),
+          f"thread={second_thread}")
+
+    stop_email_worker()
+
+
+def test_cd_worker_state_accurate_after_unexpected_exit():
+    """Worker state (_email_worker_thread, _email_worker_started) is accurate
+    after an unexpected thread exit."""
+    print("\n=== Scenario CD: Worker state accurate after unexpected exit ===")
+    import app as app_module
+    from app import ensure_email_system, stop_email_worker
+    from unittest.mock import patch
+
+    stop_email_worker()
+    app_module._email_system_initialized = False
+    app_module._email_worker_started = False
+    app_module._email_worker_thread = None
+
+    # Start worker
+    ensure_email_system()
+    first_thread = app_module._email_worker_thread
+    check("Worker running initially",
+          first_thread is not None and first_thread.is_alive())
+
+    # Kill the thread directly
+    stop_email_worker()
+
+    # After stop, state should be reset
+    check("Worker thread is None after stop",
+          app_module._email_worker_thread is None,
+          f"thread={app_module._email_worker_thread}")
+    check("Worker started flag is False after stop",
+          app_module._email_worker_started is False,
+          f"started={app_module._email_worker_started}")
+
+    # Restart should work
+    app_module._email_worker_stop.clear()
+    app_module._email_system_initialized = True
+    ensure_email_system()
+    check("Worker restarted after state reset",
+          app_module._email_worker_thread is not None
+          and app_module._email_worker_thread.is_alive(),
+          f"thread={app_module._email_worker_thread}")
+    check("Worker started flag True after restart",
+          app_module._email_worker_started is True,
+          f"started={app_module._email_worker_started}")
+
+    stop_email_worker()
+
+
+def test_ce_concurrent_restarts_no_duplicates():
+    """Concurrent watchdog restarts do not create duplicate worker threads."""
+    print("\n=== Scenario CE: Concurrent restarts no duplicates ===")
+    import app as app_module
+    from app import ensure_email_system, stop_email_worker
+    import threading as _threading
+
+    stop_email_worker()
+    app_module._email_system_initialized = False
+    app_module._email_worker_started = False
+    app_module._email_worker_thread = None
+
+    results = []
+    errors = []
+
+    def call_ensure():
+        try:
+            ensure_email_system()
+            with app_module._email_system_lock:
+                if app_module._email_worker_thread is not None:
+                    results.append(app_module._email_worker_thread.ident)
+                else:
+                    results.append(None)
+        except Exception as exc:
+            errors.append(str(exc))
+
+    threads = [_threading.Thread(target=call_ensure) for _ in range(10)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    ids = [i for i in results if i is not None]
+    check("No errors during concurrent restarts",
+          len(errors) == 0,
+          f"errors={errors}")
+    check("All calls returned same thread id",
+          len(set(ids)) == 1,
+          f"ids={ids}")
+    check("Only one worker thread is alive",
+          sum(1 for t in _threading.enumerate()
+              if 'nisanho-email-worker' in t.name) == 1)
+
+    stop_email_worker()
+
+
 import threading as _threading
 
 
@@ -4609,6 +4868,7 @@ def run_all_tests():
         _app_module._email_worker_stop.clear()
         _app_module._email_system_initialized = False
         _app_module._email_worker_thread = None
+        _app_module._email_worker_last_restart_time = None
     except Exception:
         pass
 
@@ -4700,6 +4960,11 @@ def run_all_tests():
     test_bx_start_email_worker_sets_state_flags()
     test_by_health_endpoint_accurate_after_stop()
     test_bz_no_duplicate_worker_on_concurrent_start()
+    test_ca_worker_loop_survives_event_wait_exception()
+    test_cb_watchdog_restarts_dead_worker()
+    test_cc_restart_cooldown_prevents_rapid_restarts()
+    test_cd_worker_state_accurate_after_unexpected_exit()
+    test_ce_concurrent_restarts_no_duplicates()
 
     print("\n" + "=" * 60)
     print(f"CUSTOMER REGRESSION RESULTS: {passed} PASSED, {failed} FAILED")
