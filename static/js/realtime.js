@@ -494,8 +494,8 @@ function initNisanhoRealtime() {
     if (cbox && cbox.dataset.conversationId) socket.emit('join_chat', { conversation_id: Number(cbox.dataset.conversationId) });
     const aform = document.getElementById('admin-chat-form');
     if (aform && aform.dataset.conversationId) socket.emit('join_chat', { conversation_id: Number(aform.dataset.conversationId) });
-    syncChatHistory(false);
-    refreshUnread();
+    lastMsgId = 0;
+    reconcileAll();
     // Fetch missed notifications after reconnection.
     if (isAdmin) {
       try {
@@ -604,6 +604,8 @@ function initNisanhoRealtime() {
   let activeConvId = null;
   let lastMsgId = 0;
   let syncTimer = null;
+  let syncInProgress = false;
+  let syncRetryDelay = 30000;
 
   function getActiveConversationId() {
     // On the customer Messages page, the history view is the active
@@ -671,12 +673,30 @@ function initNisanhoRealtime() {
   // active conversation for messages missed by another tab/device. Only the
   // active conversation is fetched (cheap), and it is incremental.
   // Socket.IO is the primary delivery mechanism; this timer is a backstop.
+  async function reconcileAll() {
+    if (syncInProgress) return;
+    syncInProgress = true;
+    try {
+      await syncChatHistory(true);
+      await refreshUnread();
+      if (isAdmin) {
+        await softRefreshOrdersSection();
+        await softRefreshConversationList();
+      }
+      if (isCustomer) await loadCustomerConversations();
+      syncRetryDelay = 30000;
+    } catch (e) {
+      // Back off on failure, but never clear session/auth state.
+      syncRetryDelay = Math.min(syncRetryDelay * 2, 120000);
+    } finally {
+      syncInProgress = false;
+    }
+  }
+
   function startSyncTimer() {
     if (syncTimer) return;
     syncTimer = setInterval(() => {
-      syncChatHistory(true);
-      refreshUnread();
-      if (isCustomer) loadCustomerConversations();
+      reconcileAll();
     }, 30000);
   }
 
@@ -999,17 +1019,16 @@ window.openCustomerConversation = function(convId) {
   let pollTick = 0;
   async function pollFallback() {
     pollTick += 1;
-    if (socket && socket.connected) {
-      // Live socket is primary for active delivery; periodic incremental
-      // sync + unread refresh is handled by startSyncTimer (every 20s).
-      return;
+    if (!(socket && socket.connected)) {
+      // Socket.IO disconnected (e.g. Render Free spin-down): sync via REST.
+      lastMsgId = 0;
+      await refreshUnread();
+      await syncChatHistory(false);
+      if (isCustomer) loadCustomerConversations();
+      if (isAdmin) { softRefreshOrdersSection(); softRefreshConversationList(); }
     }
-    // Socket.IO disconnected (e.g. Render Free spin-down): sync via REST.
-    lastMsgId = 0;
-    await refreshUnread();
-    syncChatHistory(false);
-    if (isCustomer) loadCustomerConversations();
-    if (isAdmin) { softRefreshOrdersSection(); softRefreshConversationList(); }
+    // Always reconcile lightly even when connected (guarded).
+    reconcileAll();
   }
 
   let lastWakeSync = 0;
@@ -1020,11 +1039,7 @@ window.openCustomerConversation = function(convId) {
     // Resuming from sleep/spin-down: force a full resync so the UI catches up.
     if (!socket.connected) socket.connect();
     lastMsgId = 0;
-    syncChatHistory(false);
-    refreshUnread();
-    if (isCustomer) loadCustomerConversations();
-    if (isAdmin) { softRefreshOrdersSection(); softRefreshConversationList(); }
-    if (isCustomer) softRefreshCustomerOrders();
+    reconcileAll();
   }
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') handleWake();
@@ -1033,9 +1048,8 @@ window.openCustomerConversation = function(convId) {
   window.addEventListener('focus', handleWake);
 
   initCustomerNotificationDropdown();
-  refreshUnread();
-  syncChatHistory(false);
-  loadCustomerConversations();
+  lastMsgId = 0;
+  reconcileAll();
   startSyncTimer();
   setInterval(pollFallback, 25000);
 }
