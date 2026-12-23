@@ -4857,6 +4857,184 @@ def test_ce_concurrent_restarts_no_duplicates():
 import threading as _threading
 
 
+def test_cf_logging_failure_does_not_kill_worker():
+    """A logging/flush failure inside the worker loop must not terminate the
+    thread. All logging calls in the loop are guarded, and the handlers never
+    raise, so the worker keeps looping."""
+    print("\n=== Scenario CF: Logging failure does not kill worker ===")
+    import app as app_module
+    from app import ensure_email_system, stop_email_worker
+    import logging as _logging
+    import time as _time
+
+    # Reset worker state before the test.
+    stop_email_worker()
+    app_module._email_system_initialized = False
+    app_module._email_worker_started = False
+    app_module._email_worker_thread = None
+    app_module._email_worker_last_restart_time = None
+    app_module._email_worker_stop.clear()
+
+    logger = app_module.app.logger
+    original = (logger.info, logger.debug, logger.exception)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("Simulated logging failure")
+
+    try:
+        ensure_email_system()
+        check("Worker running before logging failure",
+              app_module._email_worker_thread is not None
+              and app_module._email_worker_thread.is_alive())
+
+        # Break every logging level the loop uses, including the guarded
+        # exception() calls in the except handlers.
+        logger.info = boom
+        logger.debug = boom
+        logger.exception = boom
+
+        _time.sleep(1.5)  # let the loop iterate several times with broken logging
+
+        check("Worker alive despite logging failures",
+              app_module._email_worker_thread is not None
+              and app_module._email_worker_thread.is_alive())
+
+        # Restore and confirm the loop still runs normally.
+        logger.info, logger.debug, logger.exception = original
+        _time.sleep(0.5)
+        check("Worker alive after restoring logging",
+              app_module._email_worker_thread is not None
+              and app_module._email_worker_thread.is_alive())
+    finally:
+        # Always restore patched logger methods and stop the worker, even if
+        # an unexpected exception occurs (assertions via check() do not raise).
+        logger.info, logger.debug, logger.exception = original
+        stop_email_worker()
+
+
+def test_cg_logging_handler_never_raises_and_is_idempotent():
+    """_FlushingStreamHandler never raises on a broken stream, and
+    _ensure_logging_configured is idempotent and preserves existing handlers."""
+    print("\n=== Scenario CG: Logging handler robustness/idempotency ===")
+    import app as app_module
+    import logging as _logging
+    import sys as _sys
+
+    # 1. _FlushingStreamHandler with a stream that raises on write/flush.
+    class BrokenStream:
+        def write(self, data):
+            raise OSError("simulated broken stream")
+
+        def flush(self):
+            raise OSError("simulated broken flush")
+
+    handler = app_module._FlushingStreamHandler(BrokenStream())
+    record = _logging.LogRecord("t", _logging.INFO, __file__, 1, "msg", None, None)
+    try:
+        handler.emit(record)
+        raised = False
+    except Exception:
+        raised = True
+    check("_FlushingStreamHandler.emit survives broken stream", not raised,
+          f"raised={raised}")
+
+    # 2. Idempotency: calling again must not duplicate handlers.
+    root = _logging.getLogger()
+    before = len(root.handlers)
+    app_module._ensure_logging_configured()
+    after = len(root.handlers)
+    check("_ensure_logging_configured idempotent (no duplicate handlers)",
+          before == after, f"before={before}, after={after}")
+
+    # 3. Preservation: an existing custom handler is not removed.
+    class CustomHandler(_logging.Handler):
+        def emit(self, record):
+            pass
+
+    custom = CustomHandler()
+    root.addHandler(custom)
+    try:
+        app_module._ensure_logging_configured()
+        check("Existing root handler preserved",
+              custom in root.handlers)
+    finally:
+        root.removeHandler(custom)
+
+
+def test_ch_production_startup_sequence_recovers_after_cooldown():
+    """Production startup sequence: import-time worker start -> early death
+    with state preserved -> cooldown blocks immediate restart -> recovery
+    after cooldown expires when a request invokes the watchdog."""
+    print("\n=== Scenario CH: Production startup/recovery sequence ===")
+    import app as app_module
+    from app import ensure_email_system, stop_email_worker
+    import time as _time
+
+    # Reset worker state before the test.
+    stop_email_worker()
+    app_module._email_system_initialized = False
+    app_module._email_worker_started = False
+    app_module._email_worker_thread = None
+    app_module._email_worker_last_restart_time = None
+    app_module._email_worker_stop.clear()
+
+    try:
+        # Step 1: import-time startup (equivalent to module-level ensure_email_system)
+        ensure_email_system()
+        t1 = app_module._email_worker_thread
+        t0 = app_module._email_worker_last_restart_time
+        check("Step1: worker started at import-time equivalent",
+              t1 is not None and t1.is_alive()
+              and app_module._email_worker_started is True
+              and t0 is not None)
+
+        # Step 2: early termination with state preserved (started=True, cooldown
+        # intact). Stop the real thread, then restore the production-like dead
+        # state: dead thread reference, started=True, last_restart_time=t0.
+        stop_email_worker()
+        app_module._email_worker_thread = t1          # dead thread reference
+        app_module._email_worker_started = True
+        app_module._email_worker_last_restart_time = t0
+        app_module._email_system_initialized = True
+        app_module._email_worker_stop.clear()
+        check("Step2: worker dead but started=True, cooldown active",
+              t1 is not None and not t1.is_alive()
+              and app_module._email_worker_started is True
+              and app_module._email_worker_last_restart_time == t0)
+
+        # Step 3: immediate ensure (watchdog) must be blocked by cooldown.
+        ensure_email_system()
+        check("Step3: cooldown blocked immediate restart (thread not replaced)",
+              app_module._email_worker_thread is t1,
+              f"thread_is_t1={app_module._email_worker_thread is t1}")
+        check("Step3: no new alive worker created during cooldown",
+              not any(t is not t1 and t.is_alive()
+                      for t in __import__('threading').enumerate()
+                      if 'nisanho-email-worker' in t.name))
+
+        # Step 4: cooldown expires (simulate by moving the timestamp past 10s),
+        # then a request invokes the watchdog -> recovery succeeds.
+        app_module._email_worker_last_restart_time = _time.monotonic() - 11.0
+        client = app_module.app.test_client()
+        resp = client.get('/health')
+        check("Step4: watchdog request returned",
+              resp.status_code == 200, f"status={resp.status_code}")
+        t2 = app_module._email_worker_thread
+        check("Step4: worker restarted after cooldown via watchdog",
+              t2 is not None and t2 is not t1 and t2.is_alive()
+              and app_module._email_worker_started is True,
+              f"thread={t2}")
+    finally:
+        # Safely restore all worker globals and thread state, even if an
+        # unexpected exception occurs (assertions via check() do not raise).
+        stop_email_worker()
+        app_module._email_system_initialized = False
+        app_module._email_worker_started = False
+        app_module._email_worker_thread = None
+        app_module._email_worker_last_restart_time = None
+        app_module._email_worker_stop.clear()
+
+
 def run_all_tests():
 
     # Stop any leftover email worker from a previous test run to avoid DB locks
@@ -4965,6 +5143,9 @@ def run_all_tests():
     test_cc_restart_cooldown_prevents_rapid_restarts()
     test_cd_worker_state_accurate_after_unexpected_exit()
     test_ce_concurrent_restarts_no_duplicates()
+    test_cf_logging_failure_does_not_kill_worker()
+    test_cg_logging_handler_never_raises_and_is_idempotent()
+    test_ch_production_startup_sequence_recovers_after_cooldown()
 
     print("\n" + "=" * 60)
     print(f"CUSTOMER REGRESSION RESULTS: {passed} PASSED, {failed} FAILED")

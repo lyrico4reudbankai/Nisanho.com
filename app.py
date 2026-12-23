@@ -75,11 +75,24 @@ _logging_configured = False
 
 
 class _FlushingStreamHandler(logging.StreamHandler):
-    """StreamHandler that flushes after every emit for production visibility."""
+    """StreamHandler that flushes after every emit for production visibility.
+
+    Never raises: a broken stream or flush failure is swallowed so a logging
+    problem cannot terminate the email worker thread or a request.
+    """
 
     def emit(self, record):
-        super().emit(record)
-        self.flush()
+        try:
+            super().emit(record)
+        except Exception:
+            try:
+                self.handleError(record)
+            except Exception:
+                pass
+        try:
+            self.flush()
+        except Exception:
+            pass
 
 
 def _ensure_logging_configured() -> None:
@@ -109,12 +122,19 @@ def _ensure_logging_configured() -> None:
     if root.level == logging.NOTSET:
         root.setLevel(logging.INFO)
     # Ensure existing StreamHandlers flush after every emit by wrapping
-    # their emit methods.
+    # their emit methods. The wrapper never raises, so a logging/flushing
+    # failure cannot propagate to the caller (which would kill the worker).
     for h in root.handlers:
         if isinstance(h, logging.StreamHandler) and not isinstance(h, _FlushingStreamHandler):
             original_emit = h.emit
             def _flushing_emit(record, _orig=original_emit, _h=h):
-                _orig(record)
+                try:
+                    _orig(record)
+                except Exception:
+                    try:
+                        _h.handleError(record)
+                    except Exception:
+                        pass
                 try:
                     _h.flush()
                 except Exception:
@@ -2018,16 +2038,28 @@ def _email_worker_loop() -> None:
     worker thread silently. The loop only exits when _email_worker_stop
     is set (e.g. by stop_email_worker()) or the process terminates.
     """
-    app.logger.info("Email worker loop entering main cycle")
     iteration = 0
+    startup_logged = False
     while True:
         # Check stop flag at the top of each iteration so stop_email_worker()
-        # can terminate the loop promptly.
+        # can terminate the loop promptly. The log is guarded so a logging or
+        # flushing failure cannot terminate this thread.
         if _email_worker_stop.is_set():
-            app.logger.info("Email worker loop exiting after %d iterations", iteration)
+            try:
+                app.logger.info("Email worker loop exiting after %d iterations", iteration)
+            except Exception:
+                pass
             return
         try:
             iteration += 1
+            if not startup_logged:
+                # Startup log moved inside the exception-protected section so
+                # a logging/flush failure cannot kill the worker thread.
+                try:
+                    app.logger.info("Email worker loop entering main cycle")
+                except Exception:
+                    pass
+                startup_logged = True
             app.logger.debug(
                 "Email worker loop iteration %d; waiting up to 10s for wake signal",
                 iteration,
@@ -2037,24 +2069,35 @@ def _email_worker_loop() -> None:
             _email_worker_wake.wait(10.0)
             _email_worker_wake.clear()
             if _email_worker_stop.is_set():
-                app.logger.info("Email worker loop exiting after %d iterations", iteration)
+                try:
+                    app.logger.info("Email worker loop exiting after %d iterations", iteration)
+                except Exception:
+                    pass
                 return
             try:
                 _process_email_queue()
             except Exception:
                 # Never let an unhandled exception kill the worker thread.
-                app.logger.exception(
-                    "Email worker queue processing failed at iteration %d; continuing",
-                    iteration,
-                )
+                # Guard the logging call too so a broken logger cannot raise.
+                try:
+                    app.logger.exception(
+                        "Email worker queue processing failed at iteration %d; continuing",
+                        iteration,
+                    )
+                except Exception:
+                    pass
         except Exception:
             # Catch any exception outside _process_email_queue() (e.g. at
             # Event.wait(), logging, or state checks) so the worker never
-            # dies silently. Log the error and continue the loop.
-            app.logger.exception(
-                "Email worker loop unexpected error at iteration %d; continuing",
-                iteration,
-            )
+            # dies silently. Log the error and continue the loop. The logging
+            # call is guarded so a broken logger cannot re-raise here.
+            try:
+                app.logger.exception(
+                    "Email worker loop unexpected error at iteration %d; continuing",
+                    iteration,
+                )
+            except Exception:
+                pass
 
 # Proactively ensure the email system (table + worker) is initialized at
 # module import time under Gunicorn (app:app), where main() is never executed.
