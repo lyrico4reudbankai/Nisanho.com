@@ -153,7 +153,10 @@ def login_admin(client, email=TEST_ADMIN_EMAIL, password=TEST_ADMIN_PASSWORD):
 
 def create_order(client, email='test@example.com'):
     """Create an order as logged-in customer via API."""
+    with client.session_transaction() as sess:
+        csrf_token = sess.get('csrf_token')
     resp = client.post('/api/orders', json={
+        'csrf_token': csrf_token,
         'fullName': 'Test Customer',
         'companyName': 'Test Company',
         'email': email,
@@ -787,6 +790,128 @@ def test_reject_order_continues_on_email_failure():
         conn.close()
     
     print("✓ Order rejection continues and creates notification even when email fails")
+
+def get_order_decision_emails(order_id):
+    """Return decision-email queue rows for an order."""
+    conn = get_db_connection()
+    try:
+        cur = _dict_cursor(conn)
+        cur.execute(
+            _translate_query("""
+                SELECT recipient, subject, body, html_body, status, retry_count
+                FROM email_notifications
+                WHERE related_type = 'order_decision' AND related_id = ?
+                ORDER BY id ASC
+            """),
+            (order_id,)
+        )
+        return cur.fetchall()
+    finally:
+        conn.close()
+
+
+def test_approval_email_contains_order_details():
+    print("\n=== Test: Approval email contains order details ===")
+    client = setup_test_client()
+    email = unique_email("custappr")
+    register_customer(client, email)
+    login_customer(client, email)
+    order_resp = create_order(client, email)
+    order_id = order_resp.get_json()['order_id']
+    admin_client = setup_test_client()
+    login_admin(admin_client)
+    admin_approve_order(admin_client, order_id)
+    rows = get_order_decision_emails(order_id)
+    assert len(rows) == 1, f"Expected one approval email, got {len(rows)}"
+    row = rows[0]
+    assert row['recipient'].lower() == email.lower(), row['recipient']
+    combined = (row['subject'] + ' ' + (row['body'] or '') + ' ' + (row['html_body'] or '')).lower()
+    assert 'approved' in combined
+    assert 'air freight' in combined
+    assert 'manila' in combined and 'cebu' in combined
+    assert 'general' in combined
+    assert '10' in combined
+    print("✓ Approval email contains order details")
+
+
+def test_rejection_email_contains_reason():
+    print("\n=== Test: Rejection email contains reason ===")
+    client = setup_test_client()
+    email = unique_email("custrej")
+    register_customer(client, email)
+    login_customer(client, email)
+    order_resp = create_order(client, email)
+    order_id = order_resp.get_json()['order_id']
+    admin_client = setup_test_client()
+    login_admin(admin_client)
+    admin_reject_order(admin_client, order_id, 'Insufficient customs documentation')
+    rows = get_order_decision_emails(order_id)
+    assert len(rows) == 1, f"Expected one rejection email, got {len(rows)}"
+    row = rows[0]
+    combined = (row['subject'] + ' ' + (row['body'] or '') + ' ' + (row['html_body'] or '')).lower()
+    assert 'rejected' in combined
+    assert 'insufficient customs documentation' in combined
+    print("✓ Rejection email contains rejection reason")
+
+
+def test_second_approval_does_not_enqueue_email():
+    print("\n=== Test: Second approval does not enqueue another email ===")
+    client = setup_test_client()
+    email = unique_email("custdup1")
+    register_customer(client, email)
+    login_customer(client, email)
+    order_id = create_order(client, email).get_json()['order_id']
+    admin_client = setup_test_client()
+    login_admin(admin_client)
+    admin_approve_order(admin_client, order_id)
+    before = len(get_order_decision_emails(order_id))
+    admin_approve_order(admin_client, order_id)
+    after = len(get_order_decision_emails(order_id))
+    assert before == 1, before
+    assert after == 1, after
+    print("✓ Second approval does not enqueue another email")
+
+
+def test_second_rejection_does_not_enqueue_email():
+    print("\n=== Test: Second rejection does not enqueue another email ===")
+    client = setup_test_client()
+    email = unique_email("custdup2")
+    register_customer(client, email)
+    login_customer(client, email)
+    order_id = create_order(client, email).get_json()['order_id']
+    admin_client = setup_test_client()
+    login_admin(admin_client)
+    admin_reject_order(admin_client, order_id, 'First reason')
+    before = len(get_order_decision_emails(order_id))
+    admin_reject_order(admin_client, order_id, 'Second reason')
+    after = len(get_order_decision_emails(order_id))
+    assert before == 1, before
+    assert after == 1, after
+    print("✓ Second rejection does not enqueue another email")
+
+
+def test_email_enqueue_failure_preserves_order_decision():
+    print("\n=== Test: Email enqueue failure preserves order decision ===")
+    client = setup_test_client()
+    email = unique_email("custfail")
+    register_customer(client, email)
+    login_customer(client, email)
+    order_id = create_order(client, email).get_json()['order_id']
+    admin_client = setup_test_client()
+    login_admin(admin_client)
+    with patch('app.send_email', return_value=(False, 'queue unavailable')):
+        admin_approve_order(admin_client, order_id)
+    conn = get_db_connection()
+    try:
+        cur = _dict_cursor(conn)
+        cur.execute(_translate_query("SELECT status FROM dbo.orders WHERE id = ?"), (order_id,))
+        order = cur.fetchone()
+    finally:
+        conn.close()
+    assert order['status'] == 'approved', order
+    assert len(get_order_decision_emails(order_id)) == 0
+    print("✓ Email enqueue failure leaves order approved")
+
 
 def _latest_contact_message_id(email):
     conn = get_db_connection()
@@ -1716,6 +1841,11 @@ def run_all_tests():
         test_send_email_failure,
         test_approve_order_continues_on_email_failure,
         test_reject_order_continues_on_email_failure,
+        test_approval_email_contains_order_details,
+        test_rejection_email_contains_reason,
+        test_second_approval_does_not_enqueue_email,
+        test_second_rejection_does_not_enqueue_email,
+        test_email_enqueue_failure_preserves_order_decision,
         test_contact_message_view_and_reply,
         test_contact_reply_email_failure_saves,
         test_chat_via_socketio,

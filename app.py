@@ -4261,7 +4261,7 @@ def approve_order(order_id):
         audit(conn, admin_email, "approve", order_id, f"Order approved and linked to customer {customer_id}.")
         conn.commit()
         try:
-            ord_row = fetch_one(_translate_query("SELECT tracking_number, status, full_name, email FROM dbo.orders WHERE id=?"), (order_id,))
+            ord_row = fetch_one(_translate_query("SELECT tracking_number, status, full_name, email, service_required, origin, destination, cargo_type, weight FROM dbo.orders WHERE id=?"), (order_id,))
             socketio.emit("order_status", {"id": order_id, "status": "approved", "tracking_number": (ord_row or {}).get("tracking_number")}, to="admins")
             socketio.emit("order_status", {"id": order_id, "status": "approved", "tracking_number": (ord_row or {}).get("tracking_number")}, to=f"customer_{customer_id}")
             socketio.emit("customer_notification", {
@@ -4273,15 +4273,47 @@ def approve_order(order_id):
         except Exception:
             app.logger.exception("Failed to emit approve event.")
         # Send order approval email
-        tracking = (ord_row or {}).get("tracking_number", str(order_id))
+        tracking = (ord_row or {}).get("tracking_number") or str(order_id)
         safe_full_name = html.escape(full_name or "")
         safe_order_id = html.escape(str(order_id))
-        safe_tracking = html.escape(tracking)
+        safe_tracking = html.escape(str(tracking))
+        safe_service = html.escape((ord_row or {}).get("service_required") or "the requested service")
+        safe_origin = html.escape((ord_row or {}).get("origin") or "origin not specified")
+        safe_destination = html.escape((ord_row or {}).get("destination") or "destination not specified")
+        safe_cargo = html.escape((ord_row or {}).get("cargo_type") or "not specified")
+        safe_weight = html.escape((ord_row or {}).get("weight") or "not specified")
+        approval_body = (
+            f"Dear {safe_full_name},\n\nGreat news! Your order #{safe_order_id} "
+            f"(tracking: {safe_tracking}) has been approved.\n\n"
+            f"Service requested: {safe_service}\n"
+            f"Route: {safe_origin} to {safe_destination}\n"
+            f"Cargo: {safe_cargo}\n"
+            f"Weight: {safe_weight}\n\n"
+            f"Next steps: Use your tracking number to monitor your order. "
+            f"If you have any questions or need assistance, please contact Nisanho support.\n\n"
+            f"Thank you for choosing Nisanho Logistics.\n\nBest regards,\nNisanho Team"
+        )
+        approval_html = (
+            f"<p>Dear {safe_full_name},</p>"
+            f"<p>Great news! Your order <strong>#{safe_order_id}</strong> "
+            f"(tracking: <strong>{safe_tracking}</strong>) has been "
+            f"<strong style='color:green;'>approved</strong>.</p>"
+            f"<p><strong>Service requested:</strong> {safe_service}</p>"
+            f"<p><strong>Route:</strong> {safe_origin} to {safe_destination}</p>"
+            f"<p><strong>Cargo:</strong> {safe_cargo}</p>"
+            f"<p><strong>Weight:</strong> {safe_weight}</p>"
+            f"<p><strong>Next steps:</strong> Use your tracking number to monitor your order. "
+            f"If you have any questions or need assistance, please contact Nisanho support.</p>"
+            f"<p>Thank you for choosing Nisanho Logistics.</p>"
+            f"<p>Best regards,<br>Nisanho Team</p>"
+        )
         sent, err = send_email(
             email,
             f"Your Order #{safe_order_id} Has Been Approved",
-            f"Dear {safe_full_name},\n\nGreat news! Your order #{safe_order_id} (tracking: {safe_tracking}) has been approved.\n\nThank you for choosing Nisanho Logistics.\n\nBest regards,\nNisanho Team",
-            html=f"<p>Dear {safe_full_name},</p><p>Great news! Your order <strong>#{safe_order_id}</strong> (tracking: <strong>{safe_tracking}</strong>) has been <strong style='color:green;'>approved</strong>.</p><p>Thank you for choosing Nisanho Logistics.</p><p>Best regards,<br>Nisanho Team</p>",
+            approval_body,
+            html=approval_html,
+            related_type='order_decision',
+            related_id=order_id,
         )
         if not sent:
             app.logger.warning(f"Failed to send order approval email: {err}")
@@ -4409,7 +4441,7 @@ def reject_order(order_id):
         audit(conn, admin_email, "reject", order_id, reason)
         conn.commit()
         try:
-            ord_row = fetch_one("SELECT tracking_number, status, customer_id FROM dbo.orders WHERE id=?", (order_id,))
+            ord_row = fetch_one("SELECT tracking_number, status, customer_id, service_required, origin, destination, cargo_type, weight FROM dbo.orders WHERE id=?", (order_id,))
             socketio.emit("order_status", {"id": order_id, "status": "rejected", "tracking_number": (ord_row or {}).get("tracking_number")}, to="admins")
             socketio.emit("order_status", {"id": order_id, "status": "rejected", "tracking_number": (ord_row or {}).get("tracking_number")}, to=f"customer_{customer_id}")
             socketio.emit("customer_notification", {
@@ -4421,16 +4453,31 @@ def reject_order(order_id):
         except Exception:
             app.logger.exception("Failed to emit reject event.")
         # Send order rejection email
-        tracking = (ord_row or {}).get("tracking_number", str(order_id))
+        tracking = (ord_row or {}).get("tracking_number") or str(order_id)
         safe_order_full_name = html.escape(order_full_name or "")
         safe_order_id = html.escape(str(order_id))
-        safe_tracking = html.escape(tracking)
-        safe_reason = html.escape(reason or "")
+        safe_tracking = html.escape(str(tracking))
+        safe_reason = html.escape(reason or "no specific reason was provided")
         sent, err = send_email(
             order_email,
             f"Your Order #{safe_order_id} Has Been Rejected",
-            f"Dear {safe_order_full_name},\n\nWe regret to inform you that your order #{safe_order_id} (tracking: {safe_tracking}) has been rejected.\n\nReason: {safe_reason}\n\nPlease contact us if you have any questions.\n\nBest regards,\nNisanho Team",
-            html=f"<p>Dear {safe_order_full_name},</p><p>We regret to inform you that your order <strong>#{safe_order_id}</strong> (tracking: <strong>{safe_tracking}</strong>) has been <strong style='color:red;'>rejected</strong>.</p><p><strong>Reason:</strong> {safe_reason}</p><p>Please contact us if you have any questions.</p><p>Best regards,<br>Nisanho Team</p>",
+            f"Dear {safe_order_full_name},\n\nWe regret to inform you that your order #{safe_order_id} "
+            f"(tracking: {safe_tracking}) has been rejected.\n\n"
+            f"Reason: {safe_reason}\n\n"
+            f"Please contact Nisanho support if you have questions about this decision "
+            f"or would like to submit a new request.\n\nBest regards,\nNisanho Team",
+            html=(
+                f"<p>Dear {safe_order_full_name},</p>"
+                f"<p>We regret to inform you that your order <strong>#{safe_order_id}</strong> "
+                f"(tracking: <strong>{safe_tracking}</strong>) has been "
+                f"<strong style='color:red;'>rejected</strong>.</p>"
+                f"<p><strong>Reason:</strong> {safe_reason}</p>"
+                f"<p>Please contact Nisanho support if you have questions about this decision "
+                f"or would like to submit a new request.</p>"
+                f"<p>Best regards,<br>Nisanho Team</p>"
+            ),
+            related_type='order_decision',
+            related_id=order_id,
         )
         if not sent:
             app.logger.warning(f"Failed to send order rejection email: {err}")
